@@ -14,12 +14,23 @@
         <form id="lobby-form">
           <label for="pseudo">Pseudo</label>
           <input id="pseudo" name="pseudo" maxlength="20" autocomplete="nickname" placeholder="Votre pseudo" required>
+          <label for="pin">Code PIN (4 chiffres)</label>
+          <input id="pin" name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="1234" required>
           <button type="submit">Rejoindre l'arène mondiale</button>
         </form>
         <p id="connection-status" role="status" aria-live="polite"></p>
         <p class="controls">Déplacement : ZQSD / WASD ou flèches · Clic gauche : dash</p>
       </section>
-      <canvas id="game" width="900" height="600" aria-label="Arène MMO Dash Slash" hidden></canvas>
+      <div id="game-frame" class="game-frame" hidden>
+        <canvas id="game" width="900" height="600" aria-label="Arène MMO Dash Slash"></canvas>
+        <section id="chat-panel" class="chat-panel" aria-label="Chat mondial">
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+          <form id="chat-form" hidden>
+            <input id="chat-input" type="text" maxlength="80" autocomplete="off" aria-label="Message de chat" placeholder="Écrire un message…">
+          </form>
+          <span id="chat-hint" class="chat-hint">Entrée pour discuter</span>
+        </section>
+      </div>
     </main>
     <script src="/socket.io/socket.io.js"></script>
     <script type="module" src="main.js"></script>

@@ -6,7 +6,13 @@ const canvas = document.querySelector("#game");
 const ctx = canvas.getContext("2d");
 const lobby = document.querySelector("#lobby");
 const pseudoInput = document.querySelector("#pseudo");
+const pinInput = document.querySelector("#pin");
 const statusMessage = document.querySelector("#connection-status");
+const gameFrame = document.querySelector("#game-frame");
+const chatForm = document.querySelector("#chat-form");
+const chatInput = document.querySelector("#chat-input");
+const chatMessages = document.querySelector("#chat-messages");
+const chatHint = document.querySelector("#chat-hint");
 const WORLD_SIZE = 3000;
 const GRID_SIZE = 100;
 const player = new Player(WORLD_SIZE / 2, WORLD_SIZE / 2);
@@ -34,7 +40,11 @@ let orbs = [];
 let pendingOrbIds = new Set();
 let sendTimer = 0;
 let joined = false;
+let chatOpen = false;
 const replayButton = { x: 350, y: 335, width: 200, height: 54 };
+
+pseudoInput.value = localStorage.getItem("dash-slash-pseudo") ?? "";
+pinInput.value = localStorage.getItem("dash-slash-pin") ?? "";
 
 function resetGame() {
   player.x = WORLD_SIZE / 2;
@@ -146,11 +156,11 @@ function drawOrb(orb) {
   ctx.restore();
 }
 
-function drawPlayerLabel(x, y, pseudo, hp, color, radius = 16) {
+function drawPlayerLabel(x, y, pseudo, hp, color, radius = 16, level = 1) {
   ctx.textAlign = "center";
   ctx.font = "12px system-ui, sans-serif";
   ctx.fillStyle = "#f0fbff";
-  ctx.fillText(pseudo, x, y - radius - 15);
+  ctx.fillText(`${pseudo} · N${level}`, x, y - radius - 15);
   const barWidth = 42;
   ctx.fillStyle = "#182430";
   ctx.fillRect(x - barWidth / 2, y - radius - 10, barWidth, 4);
@@ -173,7 +183,7 @@ function drawRemotePlayer(remote) {
   ctx.moveTo(remote.x, remote.y);
   ctx.lineTo(remote.x + Math.cos(remote.angle) * 28, remote.y + Math.sin(remote.angle) * 28);
   ctx.stroke();
-  drawPlayerLabel(remote.x, remote.y, remote.pseudo, remote.hp, "#65f58c");
+  drawPlayerLabel(remote.x, remote.y, remote.pseudo, remote.hp, "#65f58c", 16, remote.level);
 }
 
 function drawLeaderboard() {
@@ -232,9 +242,17 @@ function joinArena(event) {
   event.preventDefault();
   if (network) return;
   const pseudo = pseudoInput.value.trim().slice(0, 20) || "Joueur";
+  const pin = pinInput.value;
+  if (!/^\d{4}$/.test(pin)) {
+    statusMessage.textContent = "Le PIN doit contenir exactement 4 chiffres.";
+    pinInput.focus();
+    return;
+  }
   pseudoInput.value = pseudo;
+  localStorage.setItem("dash-slash-pseudo", pseudo);
+  localStorage.setItem("dash-slash-pin", pin);
   statusMessage.textContent = "Connexion à l'arène…";
-  network = new Network(pseudo, {
+  network = new Network(pseudo, pin, {
     connect: () => {
       localPlayerId = network.id;
       statusMessage.textContent = "Connecté. Chargement du monde…";
@@ -251,7 +269,7 @@ function joinArena(event) {
         player.y = local.y;
         joined = true;
         lobby.hidden = true;
-        canvas.hidden = false;
+        gameFrame.hidden = false;
         canvas.focus();
       }
       player.hp = local.hp;
@@ -263,6 +281,8 @@ function joinArena(event) {
     orbCollected: (orbId) => {
       pendingOrbIds.delete(orbId);
     },
+    chatBroadcast: (message) => displayChatMessage(message),
+    playerDamaged: (message) => applyPlayerDamage(message),
     disconnect: () => {
       if (joined) statusMessage.textContent = "Connexion interrompue. Rechargez la page pour revenir.";
     },
@@ -271,8 +291,94 @@ function joinArena(event) {
 
 lobby.addEventListener("submit", joinArena);
 
+function applyPlayerDamage(message) {
+  if (!message || typeof message !== "object") return;
+  if (message.targetId === localPlayerId) {
+    player.hp = message.targetHp;
+    player.x = message.targetX;
+    player.y = message.targetY;
+  }
+  if (message.attackerId === localPlayerId) {
+    player.hp = message.attackerHp;
+    if (message.attackerDashReady) player.cooldownRemaining = 0;
+  }
+
+  onlinePlayers = onlinePlayers.map((entry) => {
+    if (entry.id === message.targetId) {
+      return {
+        ...entry,
+        hp: message.targetHp,
+        xp: message.targetXp,
+        level: message.targetLevel,
+        x: message.targetX,
+        y: message.targetY,
+      };
+    }
+    if (entry.id === message.attackerId) {
+      return {
+        ...entry,
+        hp: message.attackerHp,
+        xp: message.attackerXp,
+        level: message.attackerLevel,
+      };
+    }
+    return entry;
+  });
+}
+
+function displayChatMessage(message) {
+  if (!message || typeof message.pseudo !== "string" || typeof message.text !== "string") return;
+  const row = document.createElement("p");
+  row.className = "chat-message";
+  const name = document.createElement("strong");
+  name.textContent = `${message.pseudo}: `;
+  if (typeof message.color === "string") name.style.color = message.color;
+  row.append(name, document.createTextNode(message.text));
+  chatMessages.append(row);
+  while (chatMessages.childElementCount > 5) chatMessages.firstElementChild.remove();
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+function openChat() {
+  chatOpen = true;
+  keys.clear();
+  chatForm.hidden = false;
+  chatHint.hidden = true;
+  chatInput.focus();
+}
+
+function closeChat() {
+  chatOpen = false;
+  chatForm.hidden = true;
+  chatHint.hidden = false;
+  chatInput.value = "";
+  canvas.focus();
+}
+
+chatForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = chatInput.value.trim();
+  if (text) network.sendChatMessage(text);
+  closeChat();
+});
+
 window.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
+  if (joined && event.key === "Enter" && !chatOpen) {
+    event.preventDefault();
+    openChat();
+    return;
+  }
+  if (chatOpen) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeChat();
+    } else if (["z", "q", "s", "d", "w", "a", "arrowup", "arrowleft", "arrowdown", "arrowright"].includes(key)) {
+      event.preventDefault();
+    }
+    keys.clear();
+    return;
+  }
   if (["z", "q", "s", "d", "w", "a", "arrowup", "arrowleft", "arrowdown", "arrowright"].includes(key)) {
     event.preventDefault();
     keys.add(key);
@@ -287,7 +393,7 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 canvas.addEventListener("mousedown", (event) => {
-  if (event.button !== 0 || !joined || gameOver) return;
+  if (event.button !== 0 || !joined || gameOver || chatOpen) return;
   mouse = canvasPoint(event);
   const camera = cameraPosition();
   const worldX = mouse.x + camera.x;
@@ -423,7 +529,7 @@ function frame(time) {
   }
   player.draw(ctx);
   const local = onlinePlayers.find((entry) => entry.id === localPlayerId);
-  drawPlayerLabel(player.x, player.y, local?.pseudo ?? pseudoInput.value, player.hp, "#35efff");
+  drawPlayerLabel(player.x, player.y, local?.pseudo ?? pseudoInput.value, player.hp, "#35efff", 16, local?.level);
   for (const particle of particles) {
     ctx.globalAlpha = particle.life / 0.38;
     ctx.fillStyle = particle.color;
@@ -443,6 +549,7 @@ function frame(time) {
   ctx.fillText(`Score ${score + (local?.score ?? 0)}`, 270, 27);
   ctx.fillText(`Combo x${combo}`, 410, 27);
   ctx.fillText(`Joueurs ${onlinePlayers.length}`, 540, 27);
+  ctx.fillText(`N${local?.level ?? 1} · XP ${local?.xp ?? 0}`, 675, 27);
   drawLeaderboard();
   drawMinimap();
 

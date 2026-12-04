@@ -59,6 +59,7 @@ h1 {
 }
 
 #pseudo,
+#pin,
 #lobby-form button {
   min-height: 46px;
   border: 1px solid #35efff;
@@ -67,7 +68,8 @@ h1 {
   font: inherit;
 }
 
-#pseudo {
+#pseudo,
+#pin {
   background: #080f19;
   color: #e8faff;
 }
@@ -103,4 +105,66 @@ canvas {
 
 canvas[hidden] {
   display: none;
+}
+
+.game-frame {
+  position: relative;
+}
+
+.game-frame[hidden] {
+  display: none;
+}
+
+.chat-panel {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  width: min(340px, calc(100% - 28px));
+  padding: 9px;
+  border: 1px solid rgba(53, 239, 255, 0.3);
+  border-radius: 4px;
+  background: rgba(5, 12, 21, 0.68);
+  color: #e8faff;
+  text-align: left;
+  pointer-events: none;
+}
+
+.chat-messages {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 3px;
+  max-height: 112px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.chat-message {
+  margin: 0;
+  text-shadow: 0 1px 3px #000;
+}
+
+#chat-form:not([hidden]) {
+  margin-top: 7px;
+  pointer-events: auto;
+}
+
+#chat-input {
+  width: 100%;
+  min-height: 34px;
+  border: 1px solid #35efff;
+  border-radius: 3px;
+  padding: 5px 8px;
+  background: rgba(5, 12, 21, 0.94);
+  color: #e8faff;
+  font: inherit;
+}
+
+.chat-hint {
+  display: block;
+  margin-top: 5px;
+  color: #a9c5d0;
+  font-size: 10px;
 }
