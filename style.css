@@ -1,0 +1,106 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-height: 100vh;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  background: #080b12;
+  color: #e8faff;
+  font-family: system-ui, sans-serif;
+}
+
+main {
+  width: min(900px, calc(100vw - 32px));
+  text-align: center;
+}
+
+.lobby {
+  min-height: 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 24px;
+  border: 1px solid #21e6ff;
+  background: radial-gradient(ellipse at center, #122537 0%, #0b111c 70%);
+  box-shadow: 0 0 18px #00d9ff44, inset 0 0 32px #00d9ff0d;
+}
+
+.lobby[hidden] {
+  display: none;
+}
+
+h1 {
+  margin: 0 0 12px;
+  color: #66f6ff;
+  font-size: 1.5rem;
+  letter-spacing: 0.22em;
+  text-shadow: 0 0 14px #00d9ff88;
+}
+
+.lobby p {
+  color: #a9c5d0;
+}
+
+#lobby-form {
+  width: min(360px, 100%);
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+  text-align: left;
+}
+
+#lobby-form label {
+  color: #d8f6ff;
+  font-weight: 600;
+}
+
+#pseudo,
+#lobby-form button {
+  min-height: 46px;
+  border: 1px solid #35efff;
+  border-radius: 4px;
+  padding: 0 14px;
+  font: inherit;
+}
+
+#pseudo {
+  background: #080f19;
+  color: #e8faff;
+}
+
+#lobby-form button {
+  cursor: pointer;
+  background: #12303b;
+  color: #e8faff;
+  font-weight: 700;
+}
+
+#lobby-form button:hover {
+  background: #194654;
+}
+
+#connection-status {
+  min-height: 1.5em;
+  color: #65f6ff;
+}
+
+.controls {
+  font-size: 0.85rem;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid #21e6ff;
+  background: #0d1420;
+  box-shadow: 0 0 12px #00d9ff77, inset 0 0 28px #00d9ff0d;
+}
+
+canvas[hidden] {
+  display: none;
+}

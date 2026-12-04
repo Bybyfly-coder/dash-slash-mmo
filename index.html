@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dash Slash — Arène mondiale</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <main>
+      <section id="lobby" class="lobby">
+        <h1>Dash Slash</h1>
+        <p>Rejoignez les autres joueurs dans une arène ouverte de 3000 × 3000.</p>
+        <form id="lobby-form">
+          <label for="pseudo">Pseudo</label>
+          <input id="pseudo" name="pseudo" maxlength="20" autocomplete="nickname" placeholder="Votre pseudo" required>
+          <button type="submit">Rejoindre l'arène mondiale</button>
+        </form>
+        <p id="connection-status" role="status" aria-live="polite"></p>
+        <p class="controls">Déplacement : ZQSD / WASD ou flèches · Clic gauche : dash</p>
+      </section>
+      <canvas id="game" width="900" height="600" aria-label="Arène MMO Dash Slash" hidden></canvas>
+    </main>
+    <script src="/socket.io/socket.io.js"></script>
+    <script type="module" src="main.js"></script>
+  </body>
+</html>
