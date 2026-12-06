@@ -56,6 +56,10 @@ export class Network {
     this.socket.emit("move", { x, y, angle });
   }
 
+  reportEnemyContact() {
+    this.socket.emit("enemyContact");
+  }
+
   sendDash(dash) {
     this.socket.emit("dash", {
       id: dash.id,

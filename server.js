@@ -14,6 +14,8 @@ const arenaSize = 3000;
 const maxHp = 100;
 const dashCooldownMs = 1000;
 const dashClashWindowMs = 150;
+const enemyContactDamage = 20;
+const enemyContactCooldownMs = 600;
 const maxChests = 8;
 const chestRespawnDelayMs = 20 * 1000;
 const chestBuffDurationMs = 15 * 1000;
@@ -868,6 +870,7 @@ io.on("connection", (socket) => {
     buffEndTime: 0,
     lastDashId: 0,
     dashCooldownUntil: 0,
+    enemyContactCooldownUntil: 0,
     stunnedUntil: 0,
     mirrorShieldUntil: 0,
     tripleDashUntil: 0,
@@ -918,6 +921,34 @@ io.on("connection", (socket) => {
     const now = Date.now();
     player.positionHistory.push({ x: player.x, y: player.y, hp: player.hp, at: now });
     player.positionHistory = player.positionHistory.filter((entry) => now - entry.at <= 3500);
+  });
+
+  socket.on("enemyContact", () => {
+    const player = players[socket.id];
+    const now = Date.now();
+    if (!player || now < player.enemyContactCooldownUntil) return;
+    if (now < (player.invulnerableUntil ?? 0)) return;
+    if (hasActiveBuff(player, "shield", now)) {
+      player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
+      consumeShield(player);
+      return;
+    }
+
+    player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
+    player.hp = Math.max(0, player.hp - enemyContactDamage);
+    saveAccountProgress(player);
+    io.emit("playerDamaged", {
+      attackerId: "enemy",
+      targetId: player.id,
+      damage: enemyContactDamage,
+      source: "enemy",
+      targetHp: player.hp,
+      targetXp: player.xp,
+      targetLevel: player.level,
+      targetX: player.x,
+      targetY: player.y,
+      defeated: player.hp === 0,
+    });
   });
 
   socket.on("dash", (dash) => {

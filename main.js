@@ -1836,7 +1836,7 @@ function frame(time) {
       const dy = enemy.y - player.y;
       if (!player.invulnerable && enemy.touchCooldown === 0
         && dx * dx + dy * dy <= (enemy.radius + player.radius) ** 2) {
-        player.hp = Math.max(0, player.hp - 20);
+        network.reportEnemyContact();
         enemy.repelFrom(player.x, player.y);
       }
     }
