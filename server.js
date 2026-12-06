@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
+import { CLASSES } from "./classes.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -12,12 +13,36 @@ const io = new Server(httpServer);
 const arenaSize = 3000;
 const maxHp = 100;
 const dashCooldownMs = 1000;
+const dashClashWindowMs = 150;
+const maxChests = 8;
+const chestRespawnDelayMs = 20 * 1000;
+const chestBuffDurationMs = 15 * 1000;
+const chestBuffs = ["giant", "magnet", "shield", "haste"];
+const weatherZoneRadius = 450;
+const weatherZoneTypes = ["storm", "fog", "sanctuary"];
+const worldBossSpawnIntervalMs = 3 * 60 * 1000;
+const worldBossAttackIntervalMs = 4 * 1000;
+const worldBossTelegraphMs = 1000;
+const worldBossAttackRadius = 350;
+const worldBossAttackDamage = 30;
+const skillDefinitions = {
+  shockwave: { level: 2, cooldownMs: 6000, activeMs: 0 },
+  mirrorShield: { level: 3, cooldownMs: 8000, activeMs: 2000 },
+  tripleDash: { level: 5, cooldownMs: 12000, activeMs: 4000 },
+};
 const publicDir = path.join(__dirname, "public");
 const staticDir = existsSync(publicDir) ? publicDir : __dirname;
 const port = Number(process.env.PORT) || 3000;
 const players = Object.create(null);
 const accounts = Object.create(null);
 let nextOrbId = 0;
+let nextChestId = 0;
+let nextWorldBossId = 0;
+let worldBoss = null;
+let nextWorldBossSpawnAt = Date.now() + worldBossSpawnIntervalMs;
+let weatherUpdatedAt = Date.now();
+let lastWeatherBroadcastAt = 0;
+let lastServerTickAt = Date.now();
 
 function createOrb() {
   return {
@@ -38,6 +63,59 @@ function randomPosition() {
   };
 }
 
+function createChest() {
+  return {
+    id: `chest-${++nextChestId}`,
+    ...randomPosition(),
+    hp: 3,
+    maxHp: 3,
+    radius: 24,
+  };
+}
+
+const chests = Array.from({ length: maxChests }, createChest);
+
+function createWeatherZone(type) {
+  const angle = Math.random() * Math.PI * 2;
+  const speed = 8 + Math.random() * 8;
+  return {
+    id: `weather-${type}`,
+    type,
+    x: weatherZoneRadius + Math.random() * (arenaSize - weatherZoneRadius * 2),
+    y: weatherZoneRadius + Math.random() * (arenaSize - weatherZoneRadius * 2),
+    radius: weatherZoneRadius,
+    vx: Math.cos(angle) * speed,
+    vy: Math.sin(angle) * speed,
+  };
+}
+
+const weatherZones = weatherZoneTypes.map(createWeatherZone);
+
+function chestSnapshot() {
+  return chests.map(({ id, x, y, hp, maxHp, radius }) => ({
+    id,
+    x,
+    y,
+    hp,
+    maxHp,
+    radius,
+  }));
+}
+
+function emitChests() {
+  io.emit("chests", chestSnapshot());
+}
+
+function weatherZoneSnapshot() {
+  return weatherZones.map(({ id, type, x, y, radius }) => ({
+    id,
+    type,
+    x,
+    y,
+    radius,
+  }));
+}
+
 function isCoordinate(value) {
   return Number.isFinite(value) && value >= 0 && value <= arenaSize;
 }
@@ -52,6 +130,44 @@ function randomColor() {
   return `hsl(${Math.floor(Math.random() * 360)} 80% 60%)`;
 }
 
+function maxHpFor(player) {
+  return CLASSES[player.playerClass]?.stats.hp ?? maxHp;
+}
+
+function hasUnlockedSkill(player, skillId) {
+  return player.unlockedSkills.includes(skillId);
+}
+
+function isPlayerInWeatherZone(player, type) {
+  return weatherZones.some((zone) =>
+    zone.type === type
+    && (player.x - zone.x) ** 2 + (player.y - zone.y) ** 2 <= zone.radius ** 2);
+}
+
+function areAllies(first, second) {
+  return Boolean(first?.clanTag && first.clanTag === second?.clanTag);
+}
+
+function playerDashCooldownMs(player) {
+  const classMultiplier = CLASSES[player.playerClass]?.stats.dashCooldownMultiplier ?? 1;
+  const skillMultiplier = hasUnlockedSkill(player, "haste") ? 0.8 : 1;
+  const buffMultiplier = player.activeBuff === "haste" && player.buffEndTime > Date.now()
+    ? 0.5
+    : 1;
+  const weatherMultiplier = isPlayerInWeatherZone(player, "storm") ? 0.5 : 1;
+  return dashCooldownMs * classMultiplier * skillMultiplier * buffMultiplier * weatherMultiplier;
+}
+
+function playerSkillCooldownMs(player, cooldownMs) {
+  const passiveMultiplier = hasUnlockedSkill(player, "haste") ? 0.8 : 1;
+  const weatherMultiplier = isPlayerInWeatherZone(player, "storm") ? 0.5 : 1;
+  return cooldownMs * passiveMultiplier * weatherMultiplier;
+}
+
+function hasActiveBuff(player, buff, now = Date.now()) {
+  return player.activeBuff === buff && player.buffEndTime > now;
+}
+
 function saveAccountProgress(player) {
   const account = accounts[player.pseudo];
   if (!account) return;
@@ -59,15 +175,13 @@ function saveAccountProgress(player) {
   account.xp = player.xp;
   account.level = player.level;
   account.color = player.color;
+  account.playerClass = player.playerClass;
+  account.skillPoints = player.skillPoints;
+  account.unlockedSkills = [...player.unlockedSkills];
+  account.clanTag = player.clanTag ?? "";
 }
 
-function addExperience(player, amount) {
-  player.xp += amount;
-  while (player.xp >= player.level * 100) {
-    player.level++;
-    player.hp = maxHp;
-  }
-}
+
 
 function distanceToSegmentSquared(x, y, startX, startY, endX, endY) {
   const dx = endX - startX;
@@ -81,10 +195,613 @@ function distanceToSegmentSquared(x, y, startX, startY, endX, endY) {
   return offsetX * offsetX + offsetY * offsetY;
 }
 
+function addExperience(player, amount) {
+  player.xp += amount;
+  while (player.xp >= player.level * 100) {
+    player.level++;
+    player.skillPoints++;
+    player.hp = maxHpFor(player);
+  }
+}
+
+function collectOrbForPlayer(player, orbIndex, emitOrbList = true) {
+  if (orbIndex < 0 || orbIndex >= orbs.length) return false;
+  const [orb] = orbs.splice(orbIndex, 1);
+  player.score += 10;
+  addExperience(player, 10);
+  saveAccountProgress(player);
+  io.emit("orbCollected", orb.id);
+  if (emitOrbList) io.emit("orbs", orbs);
+  setTimeout(() => {
+    orbs.push(createOrb());
+    io.emit("orbs", orbs);
+  }, 2500);
+  return true;
+}
+
+function updateTemporaryBuffs(now) {
+  let changed = false;
+  for (const player of Object.values(players)) {
+    if (player.activeBuff && now >= player.buffEndTime) {
+      player.activeBuff = null;
+      player.buffEndTime = 0;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function updateWeatherZones(now) {
+  const elapsed = Math.min(0.25, Math.max(0, (now - weatherUpdatedAt) / 1000));
+  weatherUpdatedAt = now;
+  for (const zone of weatherZones) {
+    zone.x += zone.vx * elapsed;
+    zone.y += zone.vy * elapsed;
+    if (zone.x < zone.radius) {
+      zone.x = zone.radius + (zone.radius - zone.x);
+      zone.vx = Math.abs(zone.vx);
+    } else if (zone.x > arenaSize - zone.radius) {
+      zone.x = arenaSize - zone.radius - (zone.x - (arenaSize - zone.radius));
+      zone.vx = -Math.abs(zone.vx);
+    }
+    if (zone.y < zone.radius) {
+      zone.y = zone.radius + (zone.radius - zone.y);
+      zone.vy = Math.abs(zone.vy);
+    } else if (zone.y > arenaSize - zone.radius) {
+      zone.y = arenaSize - zone.radius - (zone.y - (arenaSize - zone.radius));
+      zone.vy = -Math.abs(zone.vy);
+    }
+  }
+}
+
+function regenerateInSanctuary(elapsedSeconds) {
+  if (elapsedSeconds <= 0) return;
+  for (const player of Object.values(players)) {
+    if (!isPlayerInWeatherZone(player, "sanctuary") || player.hp >= maxHpFor(player)) continue;
+    player.hp = Math.min(maxHpFor(player), player.hp + 5 * elapsedSeconds);
+  }
+}
+
+function updateMagnetOrbs() {
+  const magnetPlayers = Object.values(players)
+    .filter((player) => hasActiveBuff(player, "magnet"));
+  if (magnetPlayers.length === 0) return;
+
+  let changed = false;
+  for (let orbIndex = orbs.length - 1; orbIndex >= 0; orbIndex--) {
+    const orb = orbs[orbIndex];
+    let nearestPlayer = null;
+    let nearestDistance = Infinity;
+    for (const player of magnetPlayers) {
+      const distance = Math.hypot(player.x - orb.x, player.y - orb.y);
+      if (distance <= 450 && distance < nearestDistance) {
+        nearestPlayer = player;
+        nearestDistance = distance;
+      }
+    }
+    if (!nearestPlayer) continue;
+
+    if (nearestDistance <= 55) {
+      collectOrbForPlayer(nearestPlayer, orbIndex, false);
+      changed = true;
+      continue;
+    }
+
+    const pullDistance = Math.min(16, nearestDistance - 40);
+    orb.x += (nearestPlayer.x - orb.x) / nearestDistance * pullDistance;
+    orb.y += (nearestPlayer.y - orb.y) / nearestDistance * pullDistance;
+    changed = true;
+  }
+  if (changed) io.emit("orbs", orbs);
+}
+
+function consumeShield(player) {
+  player.activeBuff = null;
+  player.buffEndTime = 0;
+  io.emit("players", Object.values(players));
+}
+
+function worldBossSnapshot() {
+  if (!worldBoss) return null;
+  return {
+    id: worldBoss.id,
+    name: worldBoss.name,
+    x: worldBoss.x,
+    y: worldBoss.y,
+    hp: worldBoss.hp,
+    maxHp: worldBoss.maxHp,
+    radius: worldBoss.radius,
+    attackRadius: worldBoss.attackRadius,
+    nextAttackAt: worldBoss.nextAttackAt,
+  };
+}
+
+function spawnWorldBoss(now) {
+  worldBoss = {
+    id: `world-boss-${++nextWorldBossId}`,
+    name: "Colosse d'Obsidienne",
+    x: arenaSize / 2,
+    y: arenaSize / 2,
+    hp: 1000,
+    maxHp: 1000,
+    radius: 70,
+    attackRadius: worldBossAttackRadius,
+    nextAttackAt: now + worldBossAttackIntervalMs,
+    attackTelegraphed: false,
+    participants: new Map(),
+  };
+  io.emit("worldBoss", worldBossSnapshot());
+  io.emit("chatBroadcast", {
+    pseudo: "Arène",
+    text: "Le Colosse d'Obsidienne apparaît au centre de l'arène !",
+    color: "#bd63ff",
+  });
+}
+
+function defeatWorldBoss(boss) {
+  const participants = [...boss.participants.values()]
+    .sort((a, b) => b.damage - a.damage);
+  const topAttacker = participants[0] ?? null;
+  for (const participant of participants) {
+    addExperience(participant.player, 300);
+    if (participant === topAttacker) addExperience(participant.player, 500);
+    saveAccountProgress(participant.player);
+  }
+
+  worldBoss = null;
+  nextWorldBossSpawnAt = Date.now() + worldBossSpawnIntervalMs;
+  io.emit("worldBoss", null);
+  io.emit("worldBossDefeated", {
+    id: boss.id,
+    participants: participants.map(({ id, pseudo, damage }) => ({ id, pseudo, damage })),
+    topAttackerId: topAttacker?.id ?? null,
+  });
+  io.emit("chatBroadcast", {
+    pseudo: "Arène",
+    text: "Le Colosse d'Obsidienne est vaincu ! Les participants reçoivent leur récompense.",
+    color: "#ffd36b",
+  });
+  io.emit("players", Object.values(players));
+}
+
+function damageWorldBoss(attacker, damage) {
+  if (!worldBoss) return;
+  const boss = worldBoss;
+  const participant = boss.participants.get(attacker.id) ?? {
+    id: attacker.id,
+    pseudo: attacker.pseudo,
+    player: attacker,
+    damage: 0,
+  };
+  participant.player = attacker;
+  participant.damage += damage;
+  boss.participants.set(attacker.id, participant);
+  boss.hp = Math.max(0, boss.hp - damage);
+  io.emit("worldBossDamaged", {
+    id: boss.id,
+    attackerId: attacker.id,
+    damage,
+    hp: boss.hp,
+    maxHp: boss.maxHp,
+  });
+  io.emit("worldBoss", worldBossSnapshot());
+  if (boss.hp === 0) defeatWorldBoss(boss);
+}
+
+function updateWorldBoss(now) {
+  if (!worldBoss) {
+    if (now < nextWorldBossSpawnAt) return;
+    nextWorldBossSpawnAt = now + worldBossSpawnIntervalMs;
+    if (Object.keys(players).length > 0) spawnWorldBoss(now);
+    return;
+  }
+
+  if (!worldBoss.attackTelegraphed
+    && now >= worldBoss.nextAttackAt - worldBossTelegraphMs) {
+    worldBoss.attackTelegraphed = true;
+    io.emit("worldBossTelegraph", {
+      id: worldBoss.id,
+      x: worldBoss.x,
+      y: worldBoss.y,
+      radius: worldBoss.attackRadius,
+      impactAt: worldBoss.nextAttackAt,
+      durationMs: worldBossTelegraphMs,
+    });
+  }
+  if (now < worldBoss.nextAttackAt) return;
+
+  const boss = worldBoss;
+  const affectedPlayerIds = [];
+  for (const target of Object.values(players)) {
+    if (Math.hypot(target.x - boss.x, target.y - boss.y) > boss.attackRadius) continue;
+    if (hasActiveBuff(target, "shield", now)) {
+      consumeShield(target);
+      affectedPlayerIds.push(target.id);
+      continue;
+    }
+    if (now < (target.invulnerableUntil ?? 0)) continue;
+
+    const damage = hasUnlockedSkill(target, "heavy-armor")
+      ? Math.round(worldBossAttackDamage * 0.75)
+      : worldBossAttackDamage;
+    target.hp = Math.max(0, target.hp - damage);
+    const defeated = target.hp === 0;
+    if (defeated) {
+      target.killStreak = 0;
+      target.bounty = 0;
+      Object.assign(target, randomPosition(), { hp: maxHpFor(target) });
+    }
+    saveAccountProgress(target);
+    affectedPlayerIds.push(target.id);
+    io.emit("playerDamaged", {
+      attackerId: boss.id,
+      targetId: target.id,
+      damage,
+      source: "worldBoss",
+      targetHp: target.hp,
+      targetXp: target.xp,
+      targetLevel: target.level,
+      targetX: target.x,
+      targetY: target.y,
+      defeated,
+    });
+  }
+
+  io.emit("worldBossAttack", {
+    id: boss.id,
+    x: boss.x,
+    y: boss.y,
+    radius: boss.attackRadius,
+    damage: worldBossAttackDamage,
+    affectedPlayerIds,
+  });
+  boss.nextAttackAt += worldBossAttackIntervalMs;
+  boss.attackTelegraphed = false;
+}
+
+function getClassSkill(player, skillId) {
+  const playerClass = CLASSES[player.playerClass];
+  if (!playerClass || typeof skillId !== "string") return null;
+  for (const branch of Object.values(playerClass.branches)) {
+    const skill = branch.skills.find((entry) => entry.id === skillId);
+    if (skill) return skill;
+  }
+  return null;
+}
+
+function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
+  const effect = skill.effect;
+  const castX = skill.id === "teleportation" || skill.id === "meteor" ? x : player.x;
+  const castY = skill.id === "teleportation" || skill.id === "meteor" ? y : player.y;
+  const radius = effect.repelNearby || effect.stunNearby ? 220
+    : effect.explosiveProjectile || effect.slamOnLanding ? 160
+      : effect.maxTargets ? 500 : 0;
+  const targets = Object.values(players)
+    .filter((target) => target.id !== player.id
+      && !areAllies(player, target)
+      && radius > 0
+      && Math.hypot(target.x - castX, target.y - castY) <= radius)
+    .sort((a, b) => Math.hypot(a.x - castX, a.y - castY) - Math.hypot(b.x - castX, b.y - castY));
+  const projectileTargets = skill.id === "dagger-throw"
+    ? Object.values(players)
+      .filter((target) => target.id !== player.id
+        && !areAllies(player, target)
+        && distanceToSegmentSquared(target.x, target.y, player.x, player.y,
+          player.x + Math.cos(angle) * 500, player.y + Math.sin(angle) * 500) <= 24 ** 2)
+      .sort((a, b) => Math.hypot(a.x - player.x, a.y - player.y) - Math.hypot(b.x - player.x, b.y - player.y))
+      .slice(0, 1)
+    : [];
+  const limitedTargets = effect.maxTargets ? targets.slice(0, effect.maxTargets) : targets;
+  if (projectileTargets.length) limitedTargets.push(...projectileTargets);
+  const damage = effect.repelNearby ? 15
+    : effect.slamOnLanding || effect.explosiveProjectile ? 35
+      : effect.maxTargets || effect.projectileSpeed ? 20
+        : 0;
+  const knockback = effect.repelNearby ? 150
+    : effect.slamOnLanding || effect.explosiveProjectile ? 90
+      : effect.projectileSpeed ? 45 : 0;
+  const visualX = skill.id === "dagger-throw" ? x : castX;
+  const visualY = skill.id === "dagger-throw" ? y : castY;
+
+  if (effect.reflectNextDash) player.mirrorShieldUntil = Date.now() + 3000;
+  if (effect.durationSeconds && skill.id === "invisibility") {
+    player.invisibleUntil = Date.now() + effect.durationSeconds * 1000;
+  }
+  if (effect.instantDash) {
+    player.x = castX;
+    player.y = castY;
+    player.dashCooldownUntil = 0;
+  }
+  if (effect.dashCount) {
+    player.tripleDashUntil = Date.now() + 4000;
+    player.tripleDashCharges = effect.dashCount;
+    player.dashCooldownUntil = 0;
+  }
+  if (effect.durationSeconds && skill.id === "invulnerability") {
+    player.invulnerableUntil = Date.now() + effect.durationSeconds * 1000;
+  }
+  if (effect.leapToCursor) {
+    player.x = castX;
+    player.y = castY;
+  }
+  if (effect.restoreHp) player.hp = maxHpFor(player);
+  if (skill.id === "distortion") {
+    for (const target of targets) target.slowedUntil = Date.now() + 2500;
+  }
+  if (skill.id === "shockwave") {
+    for (const target of targets) target.stunnedUntil = Date.now() + 600;
+  }
+  if (skill.id === "rewind") {
+    const snapshot = player.positionHistory.find((entry) => Date.now() - entry.at >= 3000)
+      ?? player.positionHistory[0];
+    if (snapshot) {
+      player.x = snapshot.x;
+      player.y = snapshot.y;
+      player.hp = snapshot.hp;
+    }
+  }
+
+  for (const target of new Set(limitedTargets)) {
+    if (damage > 0) emitPlayerDamage(player, target, damage, "skill", knockback);
+  }
+
+  saveAccountProgress(player);
+  io.emit("skillEffect", {
+    playerId: player.id,
+    playerClass: player.playerClass,
+    skillId: skill.id,
+    playerX: player.x,
+    playerY: player.y,
+    playerHp: player.hp,
+    x: visualX,
+    y: visualY,
+    angle,
+    radius,
+    damage,
+    cooldownMs,
+    affectedPlayerIds: limitedTargets.map((target) => target.id),
+    effect: {
+      invisibleUntil: player.invisibleUntil ?? 0,
+      invulnerableUntil: player.invulnerableUntil ?? 0,
+      mirrorShieldUntil: player.mirrorShieldUntil ?? 0,
+      tripleDashUntil: player.tripleDashUntil ?? 0,
+      tripleDashCharges: player.tripleDashCharges,
+    },
+  });
+  io.emit("players", Object.values(players));
+}
+
+function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
+  if (areAllies(attacker, target)) return;
+  const now = Date.now();
+  if (hasActiveBuff(target, "shield", now)) {
+    consumeShield(target);
+    return;
+  }
+  if (now < (target.invulnerableUntil ?? 0)) return;
+
+  let appliedDamage = damage;
+  let critical = false;
+  if (hasUnlockedSkill(target, "heavy-armor")) appliedDamage = Math.round(appliedDamage * 0.75);
+  if (source === "dash" && hasUnlockedSkill(attacker, "overcharge")) appliedDamage += 10;
+  if (source === "dash" && hasActiveBuff(attacker, "giant", now)) appliedDamage += 15;
+  if (hasUnlockedSkill(attacker, "critical-strike")) {
+    const angleToAttacker = Math.atan2(attacker.y - target.y, attacker.x - target.x);
+    if (Math.cos(angleToAttacker - target.angle) < -0.5) {
+      appliedDamage = Math.round(appliedDamage * 1.5);
+      critical = true;
+    }
+  }
+
+  let knockbackX = target.x - attacker.x;
+  let knockbackY = target.y - attacker.y;
+  let knockbackLength = Math.hypot(knockbackX, knockbackY);
+  if (knockbackLength === 0) {
+    knockbackX = 1;
+    knockbackLength = 1;
+  }
+  target.x = Math.max(16, Math.min(arenaSize - 16, target.x + knockbackX / knockbackLength * knockbackDistance));
+  target.y = Math.max(16, Math.min(arenaSize - 16, target.y + knockbackY / knockbackLength * knockbackDistance));
+  target.hp = Math.max(0, target.hp - appliedDamage);
+
+  const defeated = target.hp === 0;
+  if (defeated) {
+    const claimedBounty = target.bounty ?? 0;
+    target.killStreak = 0;
+    target.bounty = 0;
+    Object.assign(target, randomPosition(), { hp: maxHpFor(target) });
+    attacker.score += 100;
+    addExperience(attacker, 50);
+    attacker.killStreak = (attacker.killStreak ?? 0) + 1;
+    attacker.bounty = attacker.killStreak >= 3 ? attacker.killStreak * 50 : 0;
+    if (claimedBounty > 0) {
+      addExperience(attacker, claimedBounty);
+      io.emit("chatBroadcast", {
+        pseudo: "Arène",
+        text: `${attacker.pseudo} récupère la prime de ${target.pseudo} : +${claimedBounty} XP !`,
+        color: "#ffd36b",
+      });
+    }
+    if (hasUnlockedSkill(attacker, "bloodthirst")) {
+      attacker.hp = Math.min(maxHpFor(attacker), attacker.hp + 15);
+    }
+  }
+
+  saveAccountProgress(attacker);
+  saveAccountProgress(target);
+  io.emit("playerDamaged", {
+    attackerId: attacker.id,
+    targetId: target.id,
+    damage: appliedDamage,
+    critical,
+    source,
+    targetHp: target.hp,
+    targetXp: target.xp,
+    targetLevel: target.level,
+    targetX: target.x,
+    targetY: target.y,
+    attackerHp: attacker.hp,
+    attackerXp: attacker.xp,
+    attackerLevel: attacker.level,
+    attackerDashReady: source === "dash",
+    defeated,
+  });
+}
+
+function reciprocalDashesMeet(first, second) {
+  return distanceToSegmentSquared(
+    first.startX,
+    first.startY,
+    second.startX,
+    second.startY,
+    second.endX,
+    second.endY,
+  ) <= 28 ** 2
+    && distanceToSegmentSquared(
+      second.startX,
+      second.startY,
+      first.startX,
+      first.startY,
+      first.endX,
+      first.endY,
+    ) <= 28 ** 2;
+}
+
+function resolveDashClash(firstPlayer, firstDash, secondPlayer, secondDash) {
+  firstDash.clashed = true;
+  secondDash.clashed = true;
+  firstPlayer.activeDashes = firstPlayer.activeDashes.filter((dash) => dash !== firstDash);
+  secondPlayer.activeDashes = secondPlayer.activeDashes.filter((dash) => dash !== secondDash);
+
+  const dx = secondDash.startX - firstDash.startX;
+  const dy = secondDash.startY - firstDash.startY;
+  const distance = Math.hypot(dx, dy) || 1;
+  const centerX = (firstDash.startX + secondDash.startX) / 2;
+  const centerY = (firstDash.startY + secondDash.startY) / 2;
+  const firstPosition = {
+    x: Math.max(16, Math.min(arenaSize - 16, centerX - dx / distance * 48)),
+    y: Math.max(16, Math.min(arenaSize - 16, centerY - dy / distance * 48)),
+  };
+  const secondPosition = {
+    x: Math.max(16, Math.min(arenaSize - 16, centerX + dx / distance * 48)),
+    y: Math.max(16, Math.min(arenaSize - 16, centerY + dy / distance * 48)),
+  };
+  Object.assign(firstPlayer, firstPosition);
+  Object.assign(secondPlayer, secondPosition);
+
+  io.emit("dashClash", {
+    playerIds: [firstPlayer.id, secondPlayer.id],
+    x: centerX,
+    y: centerY,
+    positions: {
+      [firstPlayer.id]: firstPosition,
+      [secondPlayer.id]: secondPosition,
+    },
+  });
+}
+
+function resolveChestHits(attacker, dash) {
+  const widthMultiplier = hasActiveBuff(attacker, "giant") ? 1.5 : 1;
+  let chestChanged = false;
+  for (let index = chests.length - 1; index >= 0; index--) {
+    const chest = chests[index];
+    if (distanceToSegmentSquared(
+      chest.x,
+      chest.y,
+      dash.startX,
+      dash.startY,
+      dash.endX,
+      dash.endY,
+    ) > (chest.radius + 6 * widthMultiplier) ** 2) continue;
+
+    chest.hp--;
+    chestChanged = true;
+    if (chest.hp > 0) continue;
+
+    chests.splice(index, 1);
+    attacker.activeBuff = chestBuffs[Math.floor(Math.random() * chestBuffs.length)];
+    attacker.buffEndTime = Date.now() + chestBuffDurationMs;
+    setTimeout(() => {
+      if (chests.length >= maxChests) return;
+      chests.push(createChest());
+      emitChests();
+    }, chestRespawnDelayMs);
+  }
+  if (chestChanged) {
+    emitChests();
+    io.emit("players", Object.values(players));
+  }
+}
+
+function resolveDashHit(attacker, dash) {
+  const now = Date.now();
+  const giantDash = hasActiveBuff(attacker, "giant", now);
+  for (const target of Object.values(players)) {
+    const hitRadius = (hasUnlockedSkill(target, "heavy-impact") ? 28 : 22)
+      * (giantDash ? 1.5 : 1);
+    if (target.id === attacker.id
+      || areAllies(attacker, target)
+      || distanceToSegmentSquared(
+        target.x,
+        target.y,
+        dash.startX,
+        dash.startY,
+        dash.endX,
+        dash.endY,
+      ) > hitRadius ** 2) continue;
+
+    if (target.mirrorShieldUntil > now) {
+      target.mirrorShieldUntil = 0;
+      attacker.stunnedUntil = now + 800;
+      dash.clashed = true;
+      for (const activeDash of attacker.activeDashes) activeDash.clashed = true;
+      attacker.activeDashes.length = 0;
+      io.emit("mirrorShieldTriggered", {
+        attackerId: attacker.id,
+        targetId: target.id,
+        stunDurationMs: 800,
+      });
+      return;
+    }
+
+    attacker.dashCooldownUntil = 0;
+    const knockback = (CLASSES[attacker.playerClass].stats.knockbackMultiplier ?? 1) * 80;
+    emitPlayerDamage(attacker, target, 25 + attacker.level * 2, "dash", knockback);
+  }
+
+  if (worldBoss
+    && distanceToSegmentSquared(
+      worldBoss.x,
+      worldBoss.y,
+      dash.startX,
+      dash.startY,
+      dash.endX,
+      dash.endY,
+    ) <= (worldBoss.radius + 22 * (giantDash ? 1.5 : 1)) ** 2) {
+    const damage = 25 + attacker.level * 2
+      + (hasUnlockedSkill(attacker, "overcharge") ? 10 : 0)
+      + (giantDash ? 15 : 0);
+    damageWorldBoss(attacker, damage);
+  }
+
+  resolveChestHits(attacker, dash);
+}
+
 io.use((socket, next) => {
+  if (socket.handshake.auth?.spectator === true) {
+    socket.data.spectator = true;
+    next();
+    return;
+  }
+
   const requestedPseudo = socket.handshake.auth?.pseudo ?? socket.handshake.query?.pseudo;
   const pseudo = sanitizePseudo(requestedPseudo);
   const pin = socket.handshake.auth?.pin ?? socket.handshake.query?.pin;
+  const requestedClass = socket.handshake.auth?.playerClass ?? socket.handshake.query?.playerClass ?? "assassin";
+  if (typeof requestedClass !== "string" || !Object.hasOwn(CLASSES, requestedClass)) {
+    next(new Error("Classe de joueur inconnue."));
+    return;
+  }
 
   if (pin !== undefined && (typeof pin !== "string" || !/^\d{4}$/.test(pin))) {
     next(new Error("Le PIN doit contenir exactement 4 chiffres."));
@@ -98,16 +815,37 @@ io.use((socket, next) => {
   }
 
   if (!account && pin !== undefined) {
-    accounts[pseudo] = { pseudo, pin, score: 0, xp: 0, level: 1, color: randomColor() };
+    accounts[pseudo] = {
+      pseudo,
+      pin,
+      score: 0,
+      xp: 0,
+      level: 1,
+      color: randomColor(),
+      playerClass: requestedClass,
+      skillPoints: 0,
+      unlockedSkills: [],
+      clanTag: "",
+    };
   }
 
   socket.data.pseudo = pseudo;
+  socket.data.playerClass = account?.playerClass ?? requestedClass;
+  socket.data.clanTag = account?.clanTag ?? "";
   next();
 });
 
 io.on("connection", (socket) => {
+  if (socket.data.spectator) {
+    socket.emit("orbs", orbs);
+    socket.emit("chests", chestSnapshot());
+    socket.emit("weatherZones", weatherZoneSnapshot());
+    return;
+  }
+
   const pseudo = socket.data.pseudo;
   const account = accounts[pseudo];
+  const playerClass = account?.playerClass ?? socket.data.playerClass ?? "assassin";
   const position = randomPosition();
 
   players[socket.id] = {
@@ -115,15 +853,33 @@ io.on("connection", (socket) => {
     pseudo,
     ...position,
     angle: 0,
-    hp: maxHp,
+    hp: CLASSES[playerClass].stats.hp,
     score: account?.score ?? 0,
     xp: account?.xp ?? 0,
     level: account?.level ?? 1,
+    playerClass,
+    skillPoints: account?.skillPoints ?? 0,
+    unlockedSkills: [...(account?.unlockedSkills ?? [])],
+    clanTag: account?.clanTag ?? socket.data.clanTag ?? "",
     color: account?.color ?? randomColor(),
+    killStreak: 0,
+    bounty: 0,
+    activeBuff: null,
+    buffEndTime: 0,
     lastDashId: 0,
     dashCooldownUntil: 0,
+    stunnedUntil: 0,
+    mirrorShieldUntil: 0,
+    tripleDashUntil: 0,
+    tripleDashCharges: 0,
+    skillCooldowns: Object.create(null),
+    activeDashes: [],
+    positionHistory: [],
   };
   socket.emit("orbs", orbs);
+  socket.emit("chests", chestSnapshot());
+  socket.emit("weatherZones", weatherZoneSnapshot());
+  socket.emit("worldBoss", worldBossSnapshot());
   let lastChatMessageAt = -Infinity;
 
   socket.on("chatMessage", (message) => {
@@ -142,13 +898,26 @@ io.on("connection", (socket) => {
     if (player) io.emit("chatBroadcast", { pseudo: player.pseudo, text, color: player.color });
   });
 
+  socket.on("setClan", (requestedTag) => {
+    const player = players[socket.id];
+    if (!player || typeof requestedTag !== "string") return;
+    player.clanTag = requestedTag.replace(/[^a-z]/gi, "").toUpperCase().slice(0, 3);
+    const account = accounts[player.pseudo];
+    if (account) account.clanTag = player.clanTag;
+    io.emit("players", Object.values(players));
+  });
+
   socket.on("move", (state) => {
     if (!state || !isCoordinate(state.x) || !isCoordinate(state.y) || !Number.isFinite(state.angle)) return;
     const player = players[socket.id];
     if (!player) return;
+    if (Date.now() < player.stunnedUntil) return;
     player.x = state.x;
     player.y = state.y;
     player.angle = state.angle;
+    const now = Date.now();
+    player.positionHistory.push({ x: player.x, y: player.y, hp: player.hp, at: now });
+    player.positionHistory = player.positionHistory.filter((entry) => now - entry.at <= 3500);
   });
 
   socket.on("dash", (dash) => {
@@ -160,17 +929,32 @@ io.on("connection", (socket) => {
       || !isCoordinate(dash.endY)) return;
 
     const attacker = players[socket.id];
+    const now = Date.now();
+    const hasTripleDash = attacker
+      && now < attacker.tripleDashUntil
+      && attacker.tripleDashCharges > 0;
     if (!attacker
+      || now < attacker.stunnedUntil
       || dash.id <= attacker.lastDashId
-      || Date.now() < attacker.dashCooldownUntil) return;
+      || (now < attacker.dashCooldownUntil && !hasTripleDash)) return;
 
     const startOffsetX = dash.startX - attacker.x;
     const startOffsetY = dash.startY - attacker.y;
     const dashLength = Math.hypot(dash.endX - dash.startX, dash.endY - dash.startY);
-    if (startOffsetX * startOffsetX + startOffsetY * startOffsetY > 60 ** 2 || dashLength > 220) return;
+    const maxDashDistance = CLASSES[attacker.playerClass].stats.dashDistance
+      * (hasActiveBuff(attacker, "giant", now) ? 1.5 : 1);
+    if (startOffsetX * startOffsetX + startOffsetY * startOffsetY > 60 ** 2
+      || dashLength > maxDashDistance + 4) return;
 
     attacker.lastDashId = dash.id;
-    attacker.dashCooldownUntil = Date.now() + dashCooldownMs;
+    if (hasTripleDash) {
+      attacker.tripleDashCharges--;
+      attacker.dashCooldownUntil = attacker.tripleDashCharges > 0 ? 0 : now + playerDashCooldownMs(attacker);
+    } else {
+      attacker.dashCooldownUntil = now + playerDashCooldownMs(attacker);
+    }
+    const activeDash = { ...dash, startedAt: now, clashed: false };
+    attacker.activeDashes.push(activeDash);
     io.emit("dash", {
       id: socket.id,
       dashId: dash.id,
@@ -180,59 +964,120 @@ io.on("connection", (socket) => {
       endY: dash.endY,
     });
 
-    let hitTarget = false;
     for (const target of Object.values(players)) {
-      if (target.id === socket.id
-        || distanceToSegmentSquared(
-          target.x,
-          target.y,
-          dash.startX,
-          dash.startY,
-          dash.endX,
-          dash.endY,
-        ) > (16 + 6) ** 2) continue;
-
-      hitTarget = true;
-      const damage = 25 + attacker.level * 2;
-      target.hp = Math.max(0, target.hp - damage);
-      let knockbackX = target.x - attacker.x;
-      let knockbackY = target.y - attacker.y;
-      let knockbackLength = Math.hypot(knockbackX, knockbackY);
-      if (knockbackLength === 0) {
-        knockbackX = dash.endX - dash.startX;
-        knockbackY = dash.endY - dash.startY;
-        knockbackLength = Math.hypot(knockbackX, knockbackY) || 1;
+      if (target.id === attacker.id) continue;
+      const opposingDash = target.activeDashes.find((candidate) =>
+        !candidate.clashed
+        && now - candidate.startedAt <= dashClashWindowMs
+        && reciprocalDashesMeet(activeDash, candidate));
+      if (opposingDash) {
+        resolveDashClash(attacker, activeDash, target, opposingDash);
+        return;
       }
-      target.x = Math.max(16, Math.min(arenaSize - 16, target.x + knockbackX / knockbackLength * 80));
-      target.y = Math.max(16, Math.min(arenaSize - 16, target.y + knockbackY / knockbackLength * 80));
-
-      const defeated = target.hp === 0;
-      if (defeated) {
-        Object.assign(target, randomPosition(), { hp: maxHp });
-        attacker.score += 100;
-        addExperience(attacker, 50);
-      }
-
-      attacker.dashCooldownUntil = 0;
-      saveAccountProgress(attacker);
-      io.emit("playerDamaged", {
-        attackerId: socket.id,
-        targetId: target.id,
-        damage,
-        targetHp: target.hp,
-        targetXp: target.xp,
-        targetLevel: target.level,
-        targetX: target.x,
-        targetY: target.y,
-        attackerHp: attacker.hp,
-        attackerXp: attacker.xp,
-        attackerLevel: attacker.level,
-        attackerDashReady: true,
-        defeated,
-      });
     }
 
-    if (hitTarget) attacker.dashCooldownUntil = 0;
+    setTimeout(() => {
+      attacker.activeDashes = attacker.activeDashes.filter((candidate) => candidate !== activeDash);
+      if (!activeDash.clashed) resolveDashHit(attacker, activeDash);
+    }, dashClashWindowMs);
+  });
+
+  socket.on("useAbility", (request) => {
+    const player = players[socket.id];
+    const skill = request?.skill;
+    const definition = typeof skill === "string" && Object.hasOwn(skillDefinitions, skill)
+      ? skillDefinitions[skill]
+      : null;
+    if (!player || !definition) {
+      socket.emit("abilityRejected", { skill, reason: "unknown" });
+      return;
+    }
+
+    const now = Date.now();
+    if (player.level < definition.level || (player.skillCooldowns[skill] ?? 0) > now) {
+      socket.emit("abilityRejected", { skill, reason: "unavailable" });
+      return;
+    }
+
+    const cooldownMs = playerSkillCooldownMs(player, definition.cooldownMs);
+    player.skillCooldowns[skill] = now + cooldownMs;
+    if (skill === "mirrorShield") player.mirrorShieldUntil = now + definition.activeMs;
+    if (skill === "tripleDash") {
+      player.tripleDashUntil = now + definition.activeMs;
+      player.tripleDashCharges = 3;
+      player.dashCooldownUntil = 0;
+    }
+    io.emit("skillActivated", {
+      playerId: socket.id,
+      skill,
+      x: player.x,
+      y: player.y,
+      cooldownMs,
+      activeMs: definition.activeMs,
+    });
+
+    if (skill === "shockwave") {
+      for (const target of Object.values(players)) {
+        if (target.id === player.id
+          || (target.x - player.x) ** 2 + (target.y - player.y) ** 2 > 220 ** 2) continue;
+        emitPlayerDamage(player, target, 15, "shockwave", 150);
+      }
+    }
+  });
+
+  socket.on("unlockSkill", (skillId) => {
+    const player = players[socket.id];
+    const skill = player && getClassSkill(player, skillId);
+    if (!player || !skill
+      || player.level < skill.level
+      || player.skillPoints < skill.skillPointCost
+      || hasUnlockedSkill(player, skill.id)) {
+      socket.emit("skillRejected", { skillId, reason: "unavailable" });
+      return;
+    }
+
+    player.skillPoints -= skill.skillPointCost;
+    player.unlockedSkills.push(skill.id);
+    saveAccountProgress(player);
+    socket.emit("skillUnlocked", {
+      playerClass: player.playerClass,
+      skillId: skill.id,
+      skillPoints: player.skillPoints,
+      unlockedSkills: [...player.unlockedSkills],
+    });
+    io.emit("players", Object.values(players));
+  });
+
+  socket.on("useSkill", (request) => {
+    const player = players[socket.id];
+    const skill = player && getClassSkill(player, request?.skillId);
+    if (!player || !skill || skill.type !== "active"
+      || !hasUnlockedSkill(player, skill.id)
+      || !isCoordinate(request?.x)
+      || !isCoordinate(request?.y)
+      || !Number.isFinite(request?.angle)
+      || Date.now() < player.stunnedUntil) {
+      socket.emit("skillRejected", { skillId: request?.skillId, reason: "unavailable" });
+      return;
+    }
+
+    const distance = Math.hypot(request.x - player.x, request.y - player.y);
+    const maxCastDistance = skill.id === "teleportation" ? 250
+      : skill.id === "meteor" ? 450
+        : null;
+    if (maxCastDistance !== null && distance > maxCastDistance) {
+      socket.emit("skillRejected", { skillId: skill.id, reason: "out-of-range" });
+      return;
+    }
+
+    const now = Date.now();
+    if ((player.skillCooldowns[skill.id] ?? 0) > now) {
+      socket.emit("skillRejected", { skillId: skill.id, reason: "cooldown" });
+      return;
+    }
+    const cooldownMs = playerSkillCooldownMs(player, skill.cooldownSeconds * 1000);
+    player.skillCooldowns[skill.id] = now + cooldownMs;
+    applySkillEffect(player, skill, request.x, request.y, request.angle, cooldownMs);
   });
 
   socket.on("collectOrb", (orbId) => {
@@ -243,17 +1088,7 @@ io.on("connection", (socket) => {
 
     const orb = orbs[orbIndex];
     if ((player.x - orb.x) ** 2 + (player.y - orb.y) ** 2 > 55 ** 2) return;
-
-    orbs.splice(orbIndex, 1);
-    player.score += 10;
-    addExperience(player, 10);
-    saveAccountProgress(player);
-    io.emit("orbCollected", orbId);
-    io.emit("orbs", orbs);
-    setTimeout(() => {
-      orbs.push(createOrb());
-      io.emit("orbs", orbs);
-    }, 2500);
+    collectOrbForPlayer(player, orbIndex);
   });
 
   socket.on("disconnect", () => {
@@ -262,6 +1097,18 @@ io.on("connection", (socket) => {
 });
 
 setInterval(() => {
+  const now = Date.now();
+  const elapsedSeconds = Math.min(0.2, Math.max(0, (now - lastServerTickAt) / 1000));
+  lastServerTickAt = now;
+  updateWeatherZones(now);
+  updateTemporaryBuffs(now);
+  updateMagnetOrbs();
+  regenerateInSanctuary(elapsedSeconds);
+  updateWorldBoss(now);
+  if (now - lastWeatherBroadcastAt >= 100) {
+    lastWeatherBroadcastAt = now;
+    io.emit("weatherZones", weatherZoneSnapshot());
+  }
   io.emit("players", Object.values(players));
 }, 50);
 

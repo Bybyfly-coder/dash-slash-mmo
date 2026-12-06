@@ -1,3 +1,5 @@
+import { drawEnemy } from "./graphics.js";
+
 export class Enemy {
   constructor(width, height, targetX, targetY, type = "hunter") {
     this.type = type;
@@ -118,7 +120,7 @@ export class Enemy {
     this.touchCooldown = 0.6;
   }
 
-  draw(ctx) {
+  draw(ctx, time = 0) {
     if (this.type === "charger" && this.phase === "telegraph") {
       ctx.save();
       ctx.strokeStyle = "#ff344f";
@@ -134,52 +136,6 @@ export class Enemy {
       ctx.stroke();
       ctx.restore();
     }
-
-    ctx.save();
-    ctx.translate(this.x, this.y);
-    ctx.rotate(this.angle);
-    ctx.shadowBlur = 14;
-
-    if (this.type === "charger") {
-      ctx.shadowColor = "#ff8b24";
-      ctx.fillStyle = "#ff982e";
-      ctx.beginPath();
-      ctx.moveTo(this.radius, 0);
-      ctx.lineTo(0, -this.radius);
-      ctx.lineTo(-this.radius, 0);
-      ctx.lineTo(0, this.radius);
-      ctx.closePath();
-      ctx.fill();
-    } else if (this.type === "guardian") {
-      ctx.shadowColor = "#bd63ff";
-      ctx.fillStyle = "#a956ed";
-      ctx.fillRect(-this.radius * 0.72, -this.radius * 0.72, this.radius * 1.44, this.radius * 1.44);
-    } else {
-      ctx.shadowColor = "#ff294f";
-      ctx.fillStyle = "#ff3658";
-      ctx.beginPath();
-      ctx.moveTo(this.radius, 0);
-      ctx.lineTo(-this.radius * 0.75, -this.radius * 0.8);
-      ctx.lineTo(-this.radius * 0.75, this.radius * 0.8);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.restore();
-
-    if (this.type === "guardian") {
-      ctx.save();
-      ctx.strokeStyle = "#e0b0ff";
-      ctx.shadowColor = "#bd63ff";
-      ctx.shadowBlur = 12;
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.arc(this.x, this.y, this.radius + 5, this.shieldAngle - 0.72, this.shieldAngle + 0.72);
-      ctx.stroke();
-      ctx.restore();
-      for (let i = 0; i < 2; i++) {
-        ctx.fillStyle = i < this.hp ? "#d9a1ff" : "#493456";
-        ctx.fillRect(this.x - 6 + i * 9, this.y + this.radius + 8, 6, 3);
-      }
-    }
+    drawEnemy(ctx, this, time);
   }
 }

@@ -8,27 +8,117 @@
   </head>
   <body>
     <main>
+      <button id="sound-toggle" class="sound-toggle" type="button" aria-label="Couper le son" aria-pressed="false" title="Couper le son">🔊</button>
+      <button id="touch-mode-toggle" class="touch-mode-toggle" type="button" aria-label="Mode Tactile désactivé" aria-pressed="false">Mode Tactile</button>
       <section id="lobby" class="lobby">
         <h1>Dash Slash</h1>
         <p>Rejoignez les autres joueurs dans une arène ouverte de 3000 × 3000.</p>
+        <section class="class-picker" aria-labelledby="class-picker-title">
+          <h2 id="class-picker-title">Choisissez votre classe</h2>
+          <div id="class-cards" class="class-cards"></div>
+        </section>
         <form id="lobby-form">
           <label for="pseudo">Pseudo</label>
           <input id="pseudo" name="pseudo" maxlength="20" autocomplete="nickname" placeholder="Votre pseudo" required>
           <label for="pin">Code PIN (4 chiffres)</label>
           <input id="pin" name="pin" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="1234" required>
-          <button type="submit">Rejoindre l'arène mondiale</button>
+          <div class="lobby-actions">
+            <button type="submit">Rejoindre l'arène mondiale</button>
+            <button id="spectate-button" type="button">Observer l'arène</button>
+          </div>
         </form>
         <p id="connection-status" role="status" aria-live="polite"></p>
-        <p class="controls">Déplacement : ZQSD / WASD ou flèches · Clic gauche : dash</p>
+        <p class="controls">Déplacement : ZQSD / WASD ou flèches · Clic gauche : dash · M : son</p>
       </section>
       <div id="game-frame" class="game-frame" hidden>
         <canvas id="game" width="900" height="600" aria-label="Arène MMO Dash Slash"></canvas>
+        <div id="mobile-controls" class="mobile-controls" hidden>
+          <div id="mobile-joystick" class="mobile-joystick" role="application" aria-label="Joystick de déplacement">
+            <span class="mobile-joystick-ring"></span>
+            <span id="mobile-stick" class="mobile-stick"></span>
+          </div>
+          <div class="mobile-actions" aria-label="Actions tactiles">
+            <button id="mobile-skill-a" class="mobile-skill" type="button" aria-label="Utiliser la compétence A">A</button>
+            <button id="mobile-dash" class="mobile-dash" type="button" aria-label="Lancer Dash Slash">DASH</button>
+            <button id="mobile-skill-r" class="mobile-skill" type="button" aria-label="Utiliser la compétence R">R</button>
+          </div>
+        </div>
+        <button id="spectator-join" class="spectator-join" type="button" hidden>Rejoindre le combat</button>
+        <nav id="spectator-controls" class="spectator-controls" aria-label="Contrôles du mode spectateur" hidden>
+          <button id="spectator-previous" type="button">‹ Joueur précédent</button>
+          <span id="spectator-status" aria-live="polite">En attente de joueurs</span>
+          <button id="spectator-next" type="button">Joueur suivant ›</button>
+          <small>← / → : changer de joueur · Espace : caméra libre · ZQSD : déplacer la caméra</small>
+        </nav>
+        <button id="pause-toggle" class="pause-toggle" type="button" aria-expanded="false" aria-controls="pause-menu">Pause [Échap]</button>
+        <button id="clan-toggle" class="clan-toggle" type="button" aria-expanded="false" aria-controls="clan-panel">Clan [G]</button>
+        <section id="clan-panel" class="clan-panel" aria-labelledby="clan-title" aria-modal="true" role="dialog" hidden>
+          <header class="clan-panel-header">
+            <h2 id="clan-title">Gestion du clan</h2>
+            <button id="clan-close" type="button" aria-label="Fermer le menu de clan">×</button>
+          </header>
+          <form id="clan-form">
+            <label for="clan-tag">Tag du clan (3 lettres)</label>
+            <div class="clan-form-row">
+              <input id="clan-tag" name="clanTag" type="text" maxlength="3" pattern="[A-Za-z]{3}" autocomplete="off" placeholder="FOX" required>
+              <button type="submit">Créer / rejoindre</button>
+            </div>
+          </form>
+          <button id="clan-leave" class="clan-leave" type="button">Quitter le clan</button>
+          <p id="clan-status" class="clan-status" role="status" aria-live="polite"></p>
+        </section>
+        <button id="skill-tree-toggle" class="skill-tree-toggle" type="button">Arbre de compétences · T</button>
+        <section id="skill-tree" class="skill-tree" aria-labelledby="skill-tree-title" aria-modal="true" role="dialog" hidden>
+          <header class="skill-tree-header">
+            <div>
+              <h2 id="skill-tree-title">Arbre de compétences</h2>
+              <p id="skill-points">Points de compétence : 0</p>
+            </div>
+            <button id="skill-tree-close" type="button" aria-label="Fermer l'arbre de compétences">×</button>
+          </header>
+          <div id="skill-tree-branches" class="skill-tree-branches"></div>
+        </section>
         <section id="chat-panel" class="chat-panel" aria-label="Chat mondial">
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
           <form id="chat-form" hidden>
             <input id="chat-input" type="text" maxlength="80" autocomplete="off" aria-label="Message de chat" placeholder="Écrire un message…">
           </form>
           <span id="chat-hint" class="chat-hint">Entrée pour discuter</span>
+        </section>
+        <section id="pause-menu" class="pause-menu" role="dialog" aria-modal="true" aria-labelledby="pause-title" hidden>
+          <div class="pause-card">
+            <header class="pause-header">
+              <h2 id="pause-title">Pause · Tuto des touches</h2>
+              <button id="pause-close" type="button" aria-label="Reprendre la partie">×</button>
+            </header>
+            <p class="pause-warning">L’arène reste en ligne : les autres joueurs continuent et vous restez exposé aux attaques.</p>
+            <div class="pause-guides">
+              <article class="pause-guide">
+                <h3>Déplacement & combat</h3>
+                <p><kbd>Z</kbd><kbd>Q</kbd><kbd>S</kbd><kbd>D</kbd>, WASD ou flèches — se déplacer.</p>
+                <p>En WASD, utilisez plutôt les flèches pour aller à gauche si <kbd>A</kbd> est assignée à une compétence.</p>
+                <p>Souris — viser · clic gauche — Dash Slash.</p>
+                <p><kbd>A</kbd> / <kbd>R</kbd> — compétences actives débloquées dans l’arbre.</p>
+              </article>
+              <article class="pause-guide">
+                <h3>Menus & communication</h3>
+                <p><kbd>T</kbd> — arbre de compétences · <kbd>G</kbd> — clan.</p>
+                <p><kbd>Entrée</kbd> — ouvrir le chat et envoyer · <kbd>Échap</kbd> — fermer le chat ou ouvrir cette pause.</p>
+                <p><kbd>M</kbd> — activer/couper le son.</p>
+              </article>
+              <article class="pause-guide">
+                <h3>Commandes tactiles</h3>
+                <p>Joystick — bouger et viser · <strong>DASH</strong> — attaquer.</p>
+                <p>Boutons <kbd>A</kbd> et <kbd>R</kbd> — lancer les compétences débloquées.</p>
+              </article>
+              <article class="pause-guide">
+                <h3>Mode spectateur</h3>
+                <p><kbd>←</kbd> / <kbd>→</kbd> — changer de joueur · <kbd>Espace</kbd> — caméra libre.</p>
+                <p><kbd>Z</kbd><kbd>Q</kbd><kbd>S</kbd><kbd>D</kbd> — déplacer la caméra libre.</p>
+              </article>
+            </div>
+            <button id="pause-resume" class="pause-resume" type="button">Reprendre la partie</button>
+          </div>
         </section>
       </div>
     </main>
