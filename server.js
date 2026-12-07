@@ -5,6 +5,7 @@ import express from "express";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
 import { CLASSES } from "./classes.js";
+import { MOUNTS, SKINS } from "./cosmetics.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -14,6 +15,9 @@ const arenaSize = 3000;
 const maxHp = 100;
 const dashCooldownMs = 1000;
 const dashClashWindowMs = 150;
+const duelRadius = 350;
+const duelDurationMs = 45_000;
+const duelInvitationDurationMs = 30_000;
 const enemyContactDamage = 20;
 const enemyContactCooldownMs = 600;
 const maxChests = 8;
@@ -37,9 +41,12 @@ const staticDir = existsSync(publicDir) ? publicDir : __dirname;
 const port = Number(process.env.PORT) || 3000;
 const players = Object.create(null);
 const accounts = Object.create(null);
+const duels = new Map();
+const duelInvitations = new Map();
 let nextOrbId = 0;
 let nextChestId = 0;
 let nextWorldBossId = 0;
+let nextDuelId = 0;
 let worldBoss = null;
 let nextWorldBossSpawnAt = Date.now() + worldBossSpawnIntervalMs;
 let weatherUpdatedAt = Date.now();
@@ -150,6 +157,62 @@ function areAllies(first, second) {
   return Boolean(first?.clanTag && first.clanTag === second?.clanTag);
 }
 
+function getPlayerDuel(player) {
+  return player?.duelId ? duels.get(player.duelId) ?? null : null;
+}
+
+function canPlayersFight(first, second) {
+  const firstDuel = getPlayerDuel(first);
+  const secondDuel = getPlayerDuel(second);
+  if (!firstDuel && !secondDuel) return !areAllies(first, second);
+  return firstDuel !== null && firstDuel === secondDuel;
+}
+
+function constrainPlayerPosition(player, x, y) {
+  const ownDuel = getPlayerDuel(player);
+  if (ownDuel) {
+    const dx = x - ownDuel.x;
+    const dy = y - ownDuel.y;
+    const distance = Math.hypot(dx, dy);
+    const maxDistance = ownDuel.radius - 16;
+    if (distance > maxDistance) {
+      const angle = Math.atan2(dy, dx);
+      x = ownDuel.x + Math.cos(angle) * maxDistance;
+      y = ownDuel.y + Math.sin(angle) * maxDistance;
+    }
+  }
+
+  for (const duel of duels.values()) {
+    if (duel === ownDuel) continue;
+    const dx = x - duel.x;
+    const dy = y - duel.y;
+    const distance = Math.hypot(dx, dy);
+    const minDistance = duel.radius + 16;
+    if (distance < minDistance) {
+      const angle = distance > 0 ? Math.atan2(dy, dx) : 0;
+      x = duel.x + Math.cos(angle) * minDistance;
+      y = duel.y + Math.sin(angle) * minDistance;
+    }
+  }
+
+  return {
+    x: Math.max(16, Math.min(arenaSize - 16, x)),
+    y: Math.max(16, Math.min(arenaSize - 16, y)),
+  };
+}
+
+function randomPlayerPosition(ignoredDuelId = null) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const position = randomPosition();
+    const insideDuel = [...duels.values()].some((duel) =>
+      duel.id !== ignoredDuelId
+      && Math.hypot(position.x - duel.x, position.y - duel.y) < duel.radius + 16);
+    if (!insideDuel) return position;
+  }
+  const fallback = randomPosition();
+  return constrainPlayerPosition({ duelId: null }, fallback.x, fallback.y);
+}
+
 function playerDashCooldownMs(player) {
   const classMultiplier = CLASSES[player.playerClass]?.stats.dashCooldownMultiplier ?? 1;
   const skillMultiplier = hasUnlockedSkill(player, "haste") ? 0.8 : 1;
@@ -181,8 +244,98 @@ function saveAccountProgress(player) {
   account.skillPoints = player.skillPoints;
   account.unlockedSkills = [...player.unlockedSkills];
   account.clanTag = player.clanTag ?? "";
+  account.gold = player.gold;
+  account.ownedSkins = [...player.ownedSkins];
+  account.equippedSkin = player.equippedSkin;
+  account.ownedMounts = [...player.ownedMounts];
+  account.equippedMount = player.equippedMount;
 }
 
+function dismountForCombat(player, now = Date.now()) {
+  if (player.isMounted) {
+    player.isMounted = false;
+    player.moveSpeedMultiplier = 1;
+  }
+  player.mountDisabledUntil = Math.max(player.mountDisabledUntil ?? 0, now + 3000);
+}
+
+function finishDuel(duel, winner, reason) {
+  if (duels.get(duel.id) !== duel) return;
+  duels.delete(duel.id);
+  for (const id of duel.playerIds) {
+    const player = players[id];
+    if (!player || player.duelId !== duel.id) continue;
+    player.duelId = null;
+    player.activeDashes.length = 0;
+  }
+
+  if (winner && players[winner.id] === winner) {
+    winner.gold += 100;
+    addExperience(winner, 100);
+    saveAccountProgress(winner);
+  }
+  io.emit("duelEnded", {
+    id: duel.id,
+    winnerId: winner?.id ?? null,
+    reason,
+    reward: winner ? { gold: 100, xp: 100 } : null,
+  });
+  io.emit("players", Object.values(players));
+}
+
+function createDuel(challenger, target) {
+  if (getPlayerDuel(challenger) || getPlayerDuel(target)) return "already-in-duel";
+  const distance = Math.hypot(challenger.x - target.x, challenger.y - target.y);
+  if (distance > (duelRadius - 16) * 2) return "too-far";
+
+  const x = (challenger.x + target.x) / 2;
+  const y = (challenger.y + target.y) / 2;
+  if (x < duelRadius + 32 || x > arenaSize - duelRadius - 32
+    || y < duelRadius + 32 || y > arenaSize - duelRadius - 32) return "out-of-bounds";
+  if ([...duels.values()].some((duel) =>
+    Math.hypot(duel.x - x, duel.y - y) < duel.radius + duelRadius + 32)) {
+    return "arena-occupied";
+  }
+
+  const duel = {
+    id: `duel-${++nextDuelId}`,
+    playerIds: [challenger.id, target.id],
+    x,
+    y,
+    radius: duelRadius,
+    endsAt: Date.now() + duelDurationMs,
+  };
+  duels.set(duel.id, duel);
+  challenger.duelId = duel.id;
+  target.duelId = duel.id;
+  for (const player of [challenger, target]) player.activeDashes.length = 0;
+  for (const player of Object.values(players)) {
+    if (duel.playerIds.includes(player.id)) continue;
+    Object.assign(player, constrainPlayerPosition(player, player.x, player.y));
+  }
+
+  io.emit("duelStarted", {
+    id: duel.id,
+    playerIds: duel.playerIds,
+    x: duel.x,
+    y: duel.y,
+    radius: duel.radius,
+    endsAt: duel.endsAt,
+  });
+  io.emit("players", Object.values(players));
+
+  setTimeout(() => {
+    if (duels.get(duel.id) !== duel) return;
+    const first = players[duel.playerIds[0]];
+    const second = players[duel.playerIds[1]];
+    const winner = !first ? second
+      : !second ? first
+        : first.hp === second.hp ? null
+          : first.hp > second.hp ? first : second;
+    finishDuel(duel, winner, "timeout");
+  }, duelDurationMs);
+  return duel;
+}
 
 
 function distanceToSegmentSquared(x, y, startX, startY, endX, endY) {
@@ -368,6 +521,7 @@ function defeatWorldBoss(boss) {
 
 function damageWorldBoss(attacker, damage) {
   if (!worldBoss) return;
+  dismountForCombat(attacker);
   const boss = worldBoss;
   const participant = boss.participants.get(attacker.id) ?? {
     id: attacker.id,
@@ -415,6 +569,7 @@ function updateWorldBoss(now) {
   const boss = worldBoss;
   const affectedPlayerIds = [];
   for (const target of Object.values(players)) {
+    if (getPlayerDuel(target)) continue;
     if (Math.hypot(target.x - boss.x, target.y - boss.y) > boss.attackRadius) continue;
     if (hasActiveBuff(target, "shield", now)) {
       consumeShield(target);
@@ -426,12 +581,13 @@ function updateWorldBoss(now) {
     const damage = hasUnlockedSkill(target, "heavy-armor")
       ? Math.round(worldBossAttackDamage * 0.75)
       : worldBossAttackDamage;
+    dismountForCombat(target, now);
     target.hp = Math.max(0, target.hp - damage);
     const defeated = target.hp === 0;
     if (defeated) {
       target.killStreak = 0;
       target.bounty = 0;
-      Object.assign(target, randomPosition(), { hp: maxHpFor(target) });
+      Object.assign(target, randomPlayerPosition(), { hp: maxHpFor(target) });
     }
     saveAccountProgress(target);
     affectedPlayerIds.push(target.id);
@@ -473,21 +629,23 @@ function getClassSkill(player, skillId) {
 
 function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
   const effect = skill.effect;
-  const castX = skill.id === "teleportation" || skill.id === "meteor" ? x : player.x;
-  const castY = skill.id === "teleportation" || skill.id === "meteor" ? y : player.y;
+  const requestedCastX = skill.id === "teleportation" || skill.id === "meteor" ? x : player.x;
+  const requestedCastY = skill.id === "teleportation" || skill.id === "meteor" ? y : player.y;
+  const castPosition = constrainPlayerPosition(player, requestedCastX, requestedCastY);
+  const { x: castX, y: castY } = castPosition;
   const radius = effect.repelNearby || effect.stunNearby ? 220
     : effect.explosiveProjectile || effect.slamOnLanding ? 160
       : effect.maxTargets ? 500 : 0;
   const targets = Object.values(players)
     .filter((target) => target.id !== player.id
-      && !areAllies(player, target)
+      && canPlayersFight(player, target)
       && radius > 0
       && Math.hypot(target.x - castX, target.y - castY) <= radius)
     .sort((a, b) => Math.hypot(a.x - castX, a.y - castY) - Math.hypot(b.x - castX, b.y - castY));
   const projectileTargets = skill.id === "dagger-throw"
     ? Object.values(players)
       .filter((target) => target.id !== player.id
-        && !areAllies(player, target)
+        && canPlayersFight(player, target)
         && distanceToSegmentSquared(target.x, target.y, player.x, player.y,
           player.x + Math.cos(angle) * 500, player.y + Math.sin(angle) * 500) <= 24 ** 2)
       .sort((a, b) => Math.hypot(a.x - player.x, a.y - player.y) - Math.hypot(b.x - player.x, b.y - player.y))
@@ -510,8 +668,7 @@ function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
     player.invisibleUntil = Date.now() + effect.durationSeconds * 1000;
   }
   if (effect.instantDash) {
-    player.x = castX;
-    player.y = castY;
+    Object.assign(player, castPosition);
     player.dashCooldownUntil = 0;
   }
   if (effect.dashCount) {
@@ -523,8 +680,7 @@ function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
     player.invulnerableUntil = Date.now() + effect.durationSeconds * 1000;
   }
   if (effect.leapToCursor) {
-    player.x = castX;
-    player.y = castY;
+    Object.assign(player, castPosition);
   }
   if (effect.restoreHp) player.hp = maxHpFor(player);
   if (skill.id === "distortion") {
@@ -537,8 +693,7 @@ function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
     const snapshot = player.positionHistory.find((entry) => Date.now() - entry.at >= 3000)
       ?? player.positionHistory[0];
     if (snapshot) {
-      player.x = snapshot.x;
-      player.y = snapshot.y;
+      Object.assign(player, constrainPlayerPosition(player, snapshot.x, snapshot.y));
       player.hp = snapshot.hp;
     }
   }
@@ -574,7 +729,7 @@ function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
 }
 
 function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
-  if (areAllies(attacker, target)) return;
+  if (!canPlayersFight(attacker, target)) return;
   const now = Date.now();
   if (hasActiveBuff(target, "shield", now)) {
     consumeShield(target);
@@ -602,17 +757,26 @@ function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
     knockbackX = 1;
     knockbackLength = 1;
   }
-  target.x = Math.max(16, Math.min(arenaSize - 16, target.x + knockbackX / knockbackLength * knockbackDistance));
-  target.y = Math.max(16, Math.min(arenaSize - 16, target.y + knockbackY / knockbackLength * knockbackDistance));
+  const targetPosition = constrainPlayerPosition(
+    target,
+    target.x + knockbackX / knockbackLength * knockbackDistance,
+    target.y + knockbackY / knockbackLength * knockbackDistance,
+  );
+  Object.assign(target, targetPosition);
+  dismountForCombat(attacker, now);
+  dismountForCombat(target, now);
   target.hp = Math.max(0, target.hp - appliedDamage);
 
   const defeated = target.hp === 0;
+  const duel = getPlayerDuel(attacker);
+  const duelWinner = duel && duel === getPlayerDuel(target) ? duel : null;
   if (defeated) {
     const claimedBounty = target.bounty ?? 0;
     target.killStreak = 0;
     target.bounty = 0;
-    Object.assign(target, randomPosition(), { hp: maxHpFor(target) });
+    Object.assign(target, randomPlayerPosition(target.duelId), { hp: maxHpFor(target) });
     attacker.score += 100;
+    attacker.gold += 25;
     addExperience(attacker, 50);
     attacker.killStreak = (attacker.killStreak ?? 0) + 1;
     attacker.bounty = attacker.killStreak >= 3 ? attacker.killStreak * 50 : 0;
@@ -648,6 +812,7 @@ function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
     attackerDashReady: source === "dash",
     defeated,
   });
+  if (defeated && duelWinner) finishDuel(duelWinner, attacker, "knockout");
 }
 
 function reciprocalDashesMeet(first, second) {
@@ -681,12 +846,10 @@ function resolveDashClash(firstPlayer, firstDash, secondPlayer, secondDash) {
   const centerX = (firstDash.startX + secondDash.startX) / 2;
   const centerY = (firstDash.startY + secondDash.startY) / 2;
   const firstPosition = {
-    x: Math.max(16, Math.min(arenaSize - 16, centerX - dx / distance * 48)),
-    y: Math.max(16, Math.min(arenaSize - 16, centerY - dy / distance * 48)),
+    ...constrainPlayerPosition(firstPlayer, centerX - dx / distance * 48, centerY - dy / distance * 48),
   };
   const secondPosition = {
-    x: Math.max(16, Math.min(arenaSize - 16, centerX + dx / distance * 48)),
-    y: Math.max(16, Math.min(arenaSize - 16, centerY + dy / distance * 48)),
+    ...constrainPlayerPosition(secondPlayer, centerX + dx / distance * 48, centerY + dy / distance * 48),
   };
   Object.assign(firstPlayer, firstPosition);
   Object.assign(secondPlayer, secondPosition);
@@ -718,9 +881,11 @@ function resolveChestHits(attacker, dash) {
 
     chest.hp--;
     chestChanged = true;
+    dismountForCombat(attacker);
     if (chest.hp > 0) continue;
 
     chests.splice(index, 1);
+    attacker.gold += 15;
     attacker.activeBuff = chestBuffs[Math.floor(Math.random() * chestBuffs.length)];
     attacker.buffEndTime = Date.now() + chestBuffDurationMs;
     setTimeout(() => {
@@ -730,6 +895,7 @@ function resolveChestHits(attacker, dash) {
     }, chestRespawnDelayMs);
   }
   if (chestChanged) {
+    saveAccountProgress(attacker);
     emitChests();
     io.emit("players", Object.values(players));
   }
@@ -742,7 +908,7 @@ function resolveDashHit(attacker, dash) {
     const hitRadius = (hasUnlockedSkill(target, "heavy-impact") ? 28 : 22)
       * (giantDash ? 1.5 : 1);
     if (target.id === attacker.id
-      || areAllies(attacker, target)
+      || !canPlayersFight(attacker, target)
       || distanceToSegmentSquared(
         target.x,
         target.y,
@@ -816,6 +982,24 @@ io.use((socket, next) => {
     return;
   }
 
+  if (account) {
+    account.gold = Number.isSafeInteger(account.gold) && account.gold >= 0 ? account.gold : 0;
+    account.ownedSkins = [...new Set([
+      "default",
+      ...(Array.isArray(account.ownedSkins) ? account.ownedSkins : []),
+    ])].filter((id) => Object.hasOwn(SKINS, id));
+    account.equippedSkin = account.ownedSkins.includes(account.equippedSkin)
+      ? account.equippedSkin
+      : "default";
+    account.ownedMounts = [...new Set(
+      (Array.isArray(account.ownedMounts) ? account.ownedMounts : [])
+        .filter((id) => Object.hasOwn(MOUNTS, id)),
+    )];
+    account.equippedMount = account.ownedMounts.includes(account.equippedMount)
+      ? account.equippedMount
+      : null;
+  }
+
   if (!account && pin !== undefined) {
     accounts[pseudo] = {
       pseudo,
@@ -828,6 +1012,11 @@ io.use((socket, next) => {
       skillPoints: 0,
       unlockedSkills: [],
       clanTag: "",
+      gold: 0,
+      ownedSkins: ["default"],
+      equippedSkin: "default",
+      ownedMounts: [],
+      equippedMount: null,
     };
   }
 
@@ -848,7 +1037,7 @@ io.on("connection", (socket) => {
   const pseudo = socket.data.pseudo;
   const account = accounts[pseudo];
   const playerClass = account?.playerClass ?? socket.data.playerClass ?? "assassin";
-  const position = randomPosition();
+  const position = randomPlayerPosition();
 
   players[socket.id] = {
     id: socket.id,
@@ -864,6 +1053,14 @@ io.on("connection", (socket) => {
     unlockedSkills: [...(account?.unlockedSkills ?? [])],
     clanTag: account?.clanTag ?? socket.data.clanTag ?? "",
     color: account?.color ?? randomColor(),
+    gold: account?.gold ?? 0,
+    ownedSkins: [...(account?.ownedSkins ?? ["default"])],
+    equippedSkin: account?.equippedSkin ?? "default",
+    ownedMounts: [...(account?.ownedMounts ?? [])],
+    equippedMount: account?.equippedMount ?? null,
+    isMounted: false,
+    moveSpeedMultiplier: 1,
+    mountDisabledUntil: 0,
     killStreak: 0,
     bounty: 0,
     activeBuff: null,
@@ -871,6 +1068,8 @@ io.on("connection", (socket) => {
     lastDashId: 0,
     dashCooldownUntil: 0,
     enemyContactCooldownUntil: 0,
+    duelId: null,
+    duelChallengeCooldownUntil: 0,
     stunnedUntil: 0,
     mirrorShieldUntil: 0,
     tripleDashUntil: 0,
@@ -910,13 +1109,122 @@ io.on("connection", (socket) => {
     io.emit("players", Object.values(players));
   });
 
+  socket.on("buyCosmetic", (request) => {
+    const player = players[socket.id];
+    const { type, id } = request ?? {};
+    const catalog = type === "skin" ? SKINS : type === "mount" ? MOUNTS : null;
+    if (!player || typeof id !== "string" || !catalog || !Object.hasOwn(catalog, id)) {
+      socket.emit("cosmeticPurchaseRejected", { type, id, reason: "unknown-cosmetic" });
+      return;
+    }
+
+    const item = catalog[id];
+    const owned = type === "skin" ? player.ownedSkins : player.ownedMounts;
+    if (!owned.includes(id)) {
+      if (player.gold < item.gold) {
+        socket.emit("cosmeticPurchaseRejected", { type, id, reason: "insufficient-gold" });
+        return;
+      }
+      player.gold -= item.gold;
+      owned.push(id);
+    }
+
+    if (type === "skin") {
+      player.equippedSkin = id;
+    } else {
+      player.equippedMount = id;
+      player.isMounted = false;
+      player.moveSpeedMultiplier = 1;
+    }
+    saveAccountProgress(player);
+    socket.emit("cosmeticPurchaseResult", { type, id, gold: player.gold });
+    io.emit("players", Object.values(players));
+  });
+
+  socket.on("toggleMount", () => {
+    const player = players[socket.id];
+    if (!player) return;
+    if (player.isMounted) {
+      player.isMounted = false;
+      player.moveSpeedMultiplier = 1;
+    } else if (Date.now() < player.mountDisabledUntil) {
+      socket.emit("mountRejected", { reason: "combat", availableAt: player.mountDisabledUntil });
+      return;
+    } else if (!player.equippedMount || !player.ownedMounts.includes(player.equippedMount)) {
+      socket.emit("mountRejected", { reason: "no-mount" });
+      return;
+    } else {
+      player.isMounted = true;
+      player.moveSpeedMultiplier = 1.5;
+    }
+    io.emit("players", Object.values(players));
+  });
+
+  socket.on("challengeDuel", (targetId) => {
+    const challenger = players[socket.id];
+    const target = typeof targetId === "string" ? players[targetId] : null;
+    const now = Date.now();
+    if (!challenger || !target || challenger.id === target.id) {
+      socket.emit("duelRejected", { reason: "player-unavailable" });
+      return;
+    }
+    if (getPlayerDuel(challenger) || getPlayerDuel(target)) {
+      socket.emit("duelRejected", { reason: "already-in-duel" });
+      return;
+    }
+    if (challenger.duelChallengeCooldownUntil > now || duelInvitations.has(target.id)) {
+      socket.emit("duelRejected", { reason: "invitation-pending" });
+      return;
+    }
+
+    const invitation = {
+      challengerId: challenger.id,
+      targetId: target.id,
+      expiresAt: now + duelInvitationDurationMs,
+    };
+    challenger.duelChallengeCooldownUntil = now + 1000;
+    duelInvitations.set(target.id, invitation);
+    socket.emit("duelInvitationSent", { targetId: target.id });
+    io.to(target.id).emit("duelInvitation", {
+      challengerId: challenger.id,
+      challengerPseudo: challenger.pseudo,
+      expiresAt: invitation.expiresAt,
+    });
+    setTimeout(() => {
+      if (duelInvitations.get(target.id) !== invitation) return;
+      duelInvitations.delete(target.id);
+      io.to(challenger.id).emit("duelInvitationExpired", { targetId: target.id });
+    }, duelInvitationDurationMs);
+  });
+
+  socket.on("acceptDuel", (challengerId) => {
+    const target = players[socket.id];
+    const invitation = duelInvitations.get(socket.id);
+    const challenger = typeof challengerId === "string" ? players[challengerId] : null;
+    if (!target || !invitation || invitation.challengerId !== challengerId
+      || invitation.expiresAt <= Date.now() || !challenger) {
+      duelInvitations.delete(socket.id);
+      socket.emit("duelRejected", { reason: "invitation-expired" });
+      return;
+    }
+    duelInvitations.delete(socket.id);
+    const result = createDuel(challenger, target);
+    if (typeof result === "string") {
+      socket.emit("duelRejected", { reason: result });
+      io.to(challenger.id).emit("duelRejected", { reason: result });
+      return;
+    }
+    socket.emit("duelAccepted", { id: result.id, challengerId });
+  });
+
   socket.on("move", (state) => {
     if (!state || !isCoordinate(state.x) || !isCoordinate(state.y) || !Number.isFinite(state.angle)) return;
     const player = players[socket.id];
     if (!player) return;
     if (Date.now() < player.stunnedUntil) return;
-    player.x = state.x;
-    player.y = state.y;
+    const position = constrainPlayerPosition(player, state.x, state.y);
+    player.x = position.x;
+    player.y = position.y;
     player.angle = state.angle;
     const now = Date.now();
     player.positionHistory.push({ x: player.x, y: player.y, hp: player.hp, at: now });
@@ -926,7 +1234,7 @@ io.on("connection", (socket) => {
   socket.on("enemyContact", () => {
     const player = players[socket.id];
     const now = Date.now();
-    if (!player || now < player.enemyContactCooldownUntil) return;
+    if (!player || getPlayerDuel(player) || now < player.enemyContactCooldownUntil) return;
     if (now < (player.invulnerableUntil ?? 0)) return;
     if (hasActiveBuff(player, "shield", now)) {
       player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
@@ -935,6 +1243,7 @@ io.on("connection", (socket) => {
     }
 
     player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
+    dismountForCombat(player, now);
     player.hp = Math.max(0, player.hp - enemyContactDamage);
     saveAccountProgress(player);
     io.emit("playerDamaged", {
@@ -977,6 +1286,8 @@ io.on("connection", (socket) => {
     if (startOffsetX * startOffsetX + startOffsetY * startOffsetY > 60 ** 2
       || dashLength > maxDashDistance + 4) return;
 
+    const endPosition = constrainPlayerPosition(attacker, dash.endX, dash.endY);
+    const acceptedDash = { ...dash, endX: endPosition.x, endY: endPosition.y };
     attacker.lastDashId = dash.id;
     if (hasTripleDash) {
       attacker.tripleDashCharges--;
@@ -984,19 +1295,19 @@ io.on("connection", (socket) => {
     } else {
       attacker.dashCooldownUntil = now + playerDashCooldownMs(attacker);
     }
-    const activeDash = { ...dash, startedAt: now, clashed: false };
+    const activeDash = { ...acceptedDash, startedAt: now, clashed: false };
     attacker.activeDashes.push(activeDash);
     io.emit("dash", {
       id: socket.id,
       dashId: dash.id,
-      startX: dash.startX,
-      startY: dash.startY,
-      endX: dash.endX,
-      endY: dash.endY,
+      startX: acceptedDash.startX,
+      startY: acceptedDash.startY,
+      endX: acceptedDash.endX,
+      endY: acceptedDash.endY,
     });
 
     for (const target of Object.values(players)) {
-      if (target.id === attacker.id) continue;
+      if (target.id === attacker.id || !canPlayersFight(attacker, target)) continue;
       const opposingDash = target.activeDashes.find((candidate) =>
         !candidate.clashed
         && now - candidate.startedAt <= dashClashWindowMs
@@ -1050,6 +1361,7 @@ io.on("connection", (socket) => {
     if (skill === "shockwave") {
       for (const target of Object.values(players)) {
         if (target.id === player.id
+          || !canPlayersFight(player, target)
           || (target.x - player.x) ** 2 + (target.y - player.y) ** 2 > 220 ** 2) continue;
         emitPlayerDamage(player, target, 15, "shockwave", 150);
       }
@@ -1123,7 +1435,23 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
+    const player = players[socket.id];
+    const duel = getPlayerDuel(player);
+    if (duel) {
+      const opponentId = duel.playerIds.find((id) => id !== socket.id);
+      finishDuel(duel, players[opponentId], "forfeit");
+    }
+    for (const [targetId, invitation] of duelInvitations) {
+      if (invitation.challengerId !== socket.id && targetId !== socket.id) continue;
+      duelInvitations.delete(targetId);
+      if (targetId !== socket.id) {
+        io.to(targetId).emit("duelInvitationExpired", { challengerId: socket.id });
+      } else {
+        io.to(invitation.challengerId).emit("duelInvitationExpired", { targetId });
+      }
+    }
     delete players[socket.id];
+    io.emit("players", Object.values(players));
   });
 });
 

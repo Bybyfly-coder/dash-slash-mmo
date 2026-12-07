@@ -3,6 +3,7 @@ import { Enemy } from "./enemies.js";
 import { Network } from "./network.js";
 import { MobileControls } from "./mobile.js";
 import { CLASSES } from "./classes.js";
+import { MOUNTS, SKINS } from "./cosmetics.js";
 import {
   drawArenaGround,
   drawBuffEffect,
@@ -56,6 +57,14 @@ const skillTreeToggle = document.querySelector("#skill-tree-toggle");
 const skillTreeClose = document.querySelector("#skill-tree-close");
 const skillTreeBranches = document.querySelector("#skill-tree-branches");
 const skillPointsLabel = document.querySelector("#skill-points");
+const shopToggle = document.querySelector("#shop-toggle");
+const goldCounter = document.querySelector("#gold-counter");
+const goldCount = document.querySelector("#gold-count");
+const shopPanel = document.querySelector("#shop-panel");
+const shopClose = document.querySelector("#shop-close");
+const shopTabs = document.querySelector(".shop-tabs");
+const shopStatus = document.querySelector("#shop-status");
+const shopItems = document.querySelector("#shop-items");
 const skillTreeStatus = document.createElement("p");
 skillTreeStatus.className = "skill-tree-status";
 skillTreeBranches.after(skillTreeStatus);
@@ -142,7 +151,11 @@ let chatOpen = false;
 let skillTreeOpen = false;
 let clanPanelOpen = false;
 let pauseMenuOpen = false;
+let shopOpen = false;
+let shopTab = "skin";
+let shopSnapshotKey = "";
 let pendingClanTag = null;
+const pendingCosmeticPurchases = new Set();
 let selectedClass = Object.hasOwn(CLASSES, localStorage.getItem("dash-slash-class"))
   ? localStorage.getItem("dash-slash-class")
   : "assassin";
@@ -236,12 +249,13 @@ function burst(x, y, angle = 0, color = null, count = 12) {
 }
 
 function togglePause(open = !pauseMenuOpen) {
+  if (open && shopOpen) toggleShop(false);
   pauseMenuOpen = joined && open;
   pauseMenu.hidden = !pauseMenuOpen;
   pauseToggle.setAttribute("aria-expanded", String(pauseMenuOpen));
   keys.clear();
   mobileControls.setGameActive(
-    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen,
+    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen,
   );
   if (pauseMenuOpen) {
     pauseResume.focus();
@@ -1007,10 +1021,103 @@ function applyClassStats(local) {
   if (classChanged) renderClassCards();
 }
 
+function shopInventorySignature(local = localPlayerData) {
+  return JSON.stringify([
+    local?.gold ?? 0,
+    local?.ownedSkins ?? ["default"],
+    local?.equippedSkin ?? "default",
+    local?.ownedMounts ?? [],
+    local?.equippedMount ?? null,
+  ]);
+}
+
+function renderShopItems() {
+  const isSkin = shopTab === "skin";
+  const catalog = isSkin ? SKINS : MOUNTS;
+  const ownedItems = isSkin
+    ? localPlayerData?.ownedSkins ?? ["default"]
+    : localPlayerData?.ownedMounts ?? [];
+  const equippedItem = isSkin
+    ? localPlayerData?.equippedSkin ?? "default"
+    : localPlayerData?.equippedMount ?? null;
+  const gold = localPlayerData?.gold ?? 0;
+  const selectedTab = shopTab === "skin" ? "shop-tab-skins" : "shop-tab-mounts";
+
+  for (const tab of shopTabs.querySelectorAll("[data-shop-tab]")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.shopTab === shopTab));
+  }
+  shopItems.setAttribute("aria-labelledby", selectedTab);
+  shopItems.replaceChildren();
+
+  for (const [id, item] of Object.entries(catalog)) {
+    const owned = ownedItems.includes(id);
+    const equipped = equippedItem === id;
+    const purchaseKey = `${shopTab}:${id}`;
+    const pending = pendingCosmeticPurchases.has(purchaseKey);
+    const article = document.createElement("article");
+    article.className = "shop-item";
+
+    const copy = document.createElement("div");
+    copy.className = "shop-item-copy";
+    const name = document.createElement("strong");
+    name.textContent = item.name;
+    const description = document.createElement("span");
+    description.textContent = isSkin ? "Lame et traînée cosmétiques" : "Monture invocable avec V";
+    const price = document.createElement("span");
+    price.className = "shop-item-price";
+    price.textContent = item.gold === 0 ? "Offert" : `🪙 ${item.gold}`;
+    copy.append(name, description, price);
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.cosmeticType = shopTab;
+    button.dataset.cosmeticId = id;
+    button.textContent = pending ? "Validation…" : equipped ? "Équipé" : owned ? "Équiper" : "Acheter";
+    button.disabled = pending || equipped || (!owned && gold < item.gold);
+    button.setAttribute(
+      "aria-label",
+      `${pending ? "Validation de" : equipped ? "Équipé :" : owned ? "Équiper" : "Acheter"} ${item.name}`,
+    );
+    article.append(copy, button);
+    shopItems.append(article);
+  }
+  shopSnapshotKey = shopInventorySignature();
+}
+
+function syncShopInventory(local) {
+  const gold = Number.isFinite(local.gold) ? Math.max(0, local.gold) : 0;
+  goldCount.textContent = gold.toLocaleString("fr-FR");
+  const signature = shopInventorySignature(local);
+  if (shopOpen && signature !== shopSnapshotKey) renderShopItems();
+  shopSnapshotKey = signature;
+}
+
+function toggleShop(open = !shopOpen) {
+  if (open && clanPanelOpen) toggleClanPanel(false);
+  if (open && skillTreeOpen) toggleSkillTree(false);
+  if (open && pauseMenuOpen) togglePause(false);
+  shopOpen = joined && !spectatorMode && open;
+  shopPanel.hidden = !shopOpen;
+  shopToggle.setAttribute("aria-expanded", String(shopOpen));
+  mobileControls.setGameActive(
+    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen,
+  );
+  if (shopOpen) {
+    keys.clear();
+    shopStatus.textContent = "";
+    shopStatus.classList.remove("error");
+    renderShopItems();
+    shopClose.focus();
+  } else {
+    shopToggle.focus();
+  }
+}
+
 function toggleSkillTree(open = !skillTreeOpen) {
+  if (open && shopOpen) toggleShop(false);
   if (open && clanPanelOpen) toggleClanPanel(false);
   skillTreeOpen = joined && open;
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
   skillTree.hidden = !skillTreeOpen;
   if (skillTreeOpen) {
     renderSkillTree();
@@ -1021,11 +1128,12 @@ function toggleSkillTree(open = !skillTreeOpen) {
 }
 
 function toggleClanPanel(open = !clanPanelOpen) {
+  if (open && shopOpen) toggleShop(false);
   if (open && skillTreeOpen) toggleSkillTree(false);
   clanPanelOpen = joined && !spectatorMode && open;
   clanPanel.hidden = !clanPanelOpen;
   clanToggle.setAttribute("aria-expanded", String(clanPanelOpen));
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
   if (clanPanelOpen) {
     keys.clear();
     clanTagInput.value = localPlayerData?.clanTag ?? "";
@@ -1171,6 +1279,30 @@ skillTreeClose.addEventListener("click", () => toggleSkillTree(false));
 pauseToggle.addEventListener("click", () => togglePause());
 pauseClose.addEventListener("click", () => togglePause(false));
 pauseResume.addEventListener("click", () => togglePause(false));
+shopToggle.addEventListener("click", () => toggleShop());
+shopClose.addEventListener("click", () => toggleShop(false));
+shopTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-shop-tab]");
+  if (!tab || !["skin", "mount"].includes(tab.dataset.shopTab)) return;
+  shopTab = tab.dataset.shopTab;
+  shopStatus.textContent = "";
+  shopStatus.classList.remove("error");
+  renderShopItems();
+});
+shopItems.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-cosmetic-id]");
+  const type = button?.dataset.cosmeticType;
+  const id = button?.dataset.cosmeticId;
+  if (!button || button.disabled || !["skin", "mount"].includes(type) || !id) return;
+
+  const purchaseKey = `${type}:${id}`;
+  if (pendingCosmeticPurchases.has(purchaseKey)) return;
+  pendingCosmeticPurchases.add(purchaseKey);
+  shopStatus.classList.remove("error");
+  shopStatus.textContent = "Achat en cours…";
+  renderShopItems();
+  network.buyCosmetic(type, id);
+});
 clanToggle.addEventListener("click", () => toggleClanPanel());
 clanClose.addEventListener("click", () => toggleClanPanel(false));
 clanTagInput.addEventListener("input", () => {
@@ -1216,6 +1348,9 @@ function connectToArena(pseudo, pin, isSpectator = false) {
         spectatorControls.hidden = false;
         skillTreeToggle.hidden = true;
         clanToggle.hidden = true;
+        shopToggle.hidden = true;
+        goldCounter.hidden = true;
+        shopPanel.hidden = true;
         chatPanel.hidden = true;
         syncSpectatorTarget();
         statusMessage.textContent = "Observation en direct.";
@@ -1259,6 +1394,9 @@ function connectToArena(pseudo, pin, isSpectator = false) {
         || (local.unlockedSkills ?? []).length !== unlockedSkills.size
         || (local.unlockedSkills ?? []).some((skillId) => !unlockedSkills.has(skillId));
       localPlayerData = local;
+      shopToggle.hidden = false;
+      goldCounter.hidden = false;
+      syncShopInventory(local);
       if (pendingClanTag !== null && local.clanTag === pendingClanTag) {
         clanStatus.textContent = pendingClanTag
           ? `Vous avez rejoint le clan [${pendingClanTag}].`
@@ -1326,6 +1464,27 @@ function connectToArena(pseudo, pin, isSpectator = false) {
     worldBossDefeated: () => {
       worldBoss = null;
       worldBossWarning = null;
+    },
+    cosmeticPurchaseResult: (message) => {
+      const key = `${message?.type}:${message?.id}`;
+      pendingCosmeticPurchases.delete(key);
+      if (localPlayerData && Number.isFinite(message?.gold)) {
+        localPlayerData = { ...localPlayerData, gold: message.gold };
+        syncShopInventory(localPlayerData);
+      }
+      shopStatus.classList.remove("error");
+      shopStatus.textContent = message?.type === "skin"
+        ? "Lame achetée et équipée."
+        : "Monture achetée et équipée.";
+      if (shopOpen) renderShopItems();
+    },
+    cosmeticPurchaseRejected: (message) => {
+      pendingCosmeticPurchases.delete(`${message?.type}:${message?.id}`);
+      shopStatus.classList.add("error");
+      shopStatus.textContent = message?.reason === "insufficient-gold"
+        ? "Vous n’avez pas assez de pièces d’or."
+        : "Cet objet ne peut pas être acheté.";
+      if (shopOpen) renderShopItems();
     },
     skillUnlocked: (message) => {
       if (message?.playerClass === selectedClass) {
@@ -1591,7 +1750,7 @@ function openChat() {
 
 function closeChat() {
   chatOpen = false;
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
   chatForm.hidden = true;
   chatHint.hidden = false;
   chatInput.value = "";
@@ -1607,7 +1766,7 @@ chatForm.addEventListener("submit", (event) => {
 
 window.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
-  if (joined && !spectatorMode && event.key === "Enter" && !chatOpen && !clanPanelOpen) {
+  if (joined && !spectatorMode && event.key === "Enter" && !chatOpen && !clanPanelOpen && !shopOpen) {
     event.preventDefault();
     openChat();
     return;
@@ -1651,6 +1810,14 @@ window.addEventListener("keydown", (event) => {
     }
     return;
   }
+  if (shopOpen) {
+    if (event.key === "Escape" || key === "b") {
+      event.preventDefault();
+      toggleShop(false);
+    }
+    keys.clear();
+    return;
+  }
   if (pauseMenuOpen) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -1688,6 +1855,11 @@ window.addEventListener("keydown", (event) => {
     }
     return;
   }
+  if (joined && key === "b" && !(event.target instanceof HTMLInputElement)) {
+    event.preventDefault();
+    toggleShop();
+    return;
+  }
   if (joined && key === "g" && event.target !== clanTagInput) {
     event.preventDefault();
     toggleClanPanel();
@@ -1719,7 +1891,7 @@ window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase())
 window.addEventListener("blur", () => keys.clear());
 
 function startDashAt(x, y) {
-  if (!joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || jumpFlight) return;
+  if (!joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || jumpFlight) return;
   player.aim(x, y);
   if (player.startDash(x, y, WORLD_SIZE, WORLD_SIZE)) {
     addSlashEffect(player.dash, player.color, false, player.activeBuff === "giant");
@@ -1749,7 +1921,7 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 canvas.addEventListener("mousedown", (event) => {
-  if (event.button !== 0 || !joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || jumpFlight) return;
+  if (event.button !== 0 || !joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || jumpFlight) return;
   mouse = canvasPoint(event);
   const camera = cameraPosition();
   const { x: worldX, y: worldY } = screenToWorld(mouse, camera);

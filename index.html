@@ -52,6 +52,23 @@
         </nav>
         <button id="pause-toggle" class="pause-toggle" type="button" aria-expanded="false" aria-controls="pause-menu">Pause [Échap]</button>
         <button id="clan-toggle" class="clan-toggle" type="button" aria-expanded="false" aria-controls="clan-panel">Clan [G]</button>
+        <button id="shop-toggle" class="shop-toggle" type="button" aria-expanded="false" aria-controls="shop-panel" hidden>Boutique [B]</button>
+        <output id="gold-counter" class="gold-counter" aria-label="Pièces d'or" hidden>🪙 <span id="gold-count">0</span></output>
+        <section id="shop-panel" class="shop-panel" aria-labelledby="shop-title" aria-modal="true" role="dialog" hidden>
+          <header class="shop-panel-header">
+            <div>
+              <h2 id="shop-title">Boutique cosmétique</h2>
+              <p>Choisissez votre prochaine apparence.</p>
+            </div>
+            <button id="shop-close" type="button" aria-label="Fermer la boutique">×</button>
+          </header>
+          <div class="shop-tabs" role="tablist" aria-label="Catégories cosmétiques">
+            <button id="shop-tab-skins" class="shop-tab" type="button" role="tab" aria-selected="true" aria-controls="shop-items" data-shop-tab="skin">Lames</button>
+            <button id="shop-tab-mounts" class="shop-tab" type="button" role="tab" aria-selected="false" aria-controls="shop-items" data-shop-tab="mount">Montures</button>
+          </div>
+          <p id="shop-status" class="shop-status" role="status" aria-live="polite"></p>
+          <div id="shop-items" class="shop-items" role="tabpanel" aria-labelledby="shop-tab-skins"></div>
+        </section>
         <section id="clan-panel" class="clan-panel" aria-labelledby="clan-title" aria-modal="true" role="dialog" hidden>
           <header class="clan-panel-header">
             <h2 id="clan-title">Gestion du clan</h2>
@@ -102,7 +119,7 @@
               </article>
               <article class="pause-guide">
                 <h3>Menus & communication</h3>
-                <p><kbd>T</kbd> — arbre de compétences · <kbd>G</kbd> — clan.</p>
+                <p><kbd>T</kbd> — arbre de compétences · <kbd>G</kbd> — clan · <kbd>B</kbd> — boutique.</p>
                 <p><kbd>Entrée</kbd> — ouvrir le chat et envoyer · <kbd>Échap</kbd> — fermer le chat ou ouvrir cette pause.</p>
                 <p><kbd>M</kbd> — activer/couper le son.</p>
               </article>

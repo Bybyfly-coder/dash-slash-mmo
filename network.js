@@ -41,6 +41,8 @@ export class Network {
     this.socket.on("mirrorShieldTriggered", (message) => handlers.mirrorShieldTriggered(message));
     this.socket.on("skillActivated", (message) => handlers.skillActivated(message));
     this.socket.on("abilityRejected", (message) => handlers.abilityRejected(message));
+    this.socket.on("cosmeticPurchaseResult", (message) => handlers.cosmeticPurchaseResult(message));
+    this.socket.on("cosmeticPurchaseRejected", (message) => handlers.cosmeticPurchaseRejected(message));
     this.socket.on("disconnect", () => handlers.disconnect());
   }
 
@@ -84,6 +86,10 @@ export class Network {
 
   unlockSkill(skillId) {
     this.socket.emit("unlockSkill", skillId);
+  }
+
+  buyCosmetic(type, id) {
+    this.socket.emit("buyCosmetic", { type, id });
   }
 
   setClan(tag) {
