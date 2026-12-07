@@ -5,6 +5,7 @@ const TWO_PI = Math.PI * 2;
 let floorPattern;
 let pillars;
 
+export const SAFE_ZONE = Object.freeze({ x: 450, y: 450, radius: 280 });
 const ARENA_CENTER = 1500;
 const PAD_RING_RADIUS = 510;
 
@@ -1036,6 +1037,48 @@ export function drawWorldBossWarning(ctx, warning, time = 0, now = Date.now()) {
   ctx.beginPath();
   ctx.arc(warning.x, warning.y, warning.radius * 0.88, 0, TWO_PI);
   ctx.stroke();
+  ctx.restore();
+}
+
+export function drawSafeZone(ctx, time = 0) {
+  const { x, y, radius } = SAFE_ZONE;
+  ctx.save();
+  ctx.translate(x, y);
+
+  const fill = ctx.createRadialGradient(0, 0, 24, 0, 0, radius);
+  fill.addColorStop(0, "rgba(77, 255, 174, 0.1)");
+  fill.addColorStop(0.82, "rgba(67, 241, 196, 0.07)");
+  fill.addColorStop(1, "rgba(41, 237, 199, 0)");
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, TWO_PI);
+  ctx.fill();
+
+  ctx.strokeStyle = "#69ffb5";
+  ctx.globalAlpha = 0.7 + Math.sin(time * 2.4) * 0.1;
+  ctx.lineWidth = 3;
+  ctx.shadowColor = "#3fffc2";
+  ctx.shadowBlur = 18;
+  ctx.setLineDash([22, 14]);
+  ctx.lineDashOffset = -time * 20;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 4, 0, TWO_PI);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.globalAlpha = 0.3;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 18, 0, TWO_PI);
+  ctx.stroke();
+
+  ctx.globalAlpha = 1;
+  ctx.font = "bold 14px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#bdffe0";
+  ctx.shadowBlur = 10;
+  ctx.fillText("SAFE ZONE — PvP Désactivé", 0, 0);
   ctx.restore();
 }
 

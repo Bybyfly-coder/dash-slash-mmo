@@ -14,6 +14,7 @@ const httpServer = createServer(app);
 const io = new Server(httpServer);
 const arenaSize = 3000;
 const maxHp = 100;
+const safeZone = { x: 450, y: 450, radius: 280 };
 const dashCooldownMs = 1000;
 const dashClashWindowMs = 150;
 const duelRadius = 350;
@@ -164,6 +165,10 @@ function isPlayerInWeatherZone(player, type) {
     && (player.x - zone.x) ** 2 + (player.y - zone.y) ** 2 <= zone.radius ** 2);
 }
 
+function isPlayerInSafeZone(player) {
+  return (player.x - safeZone.x) ** 2 + (player.y - safeZone.y) ** 2 <= safeZone.radius ** 2;
+}
+
 function areAllies(first, second) {
   return Boolean(first?.clanTag && first.clanTag === second?.clanTag);
 }
@@ -173,6 +178,7 @@ function getPlayerDuel(player) {
 }
 
 function canPlayersFight(first, second) {
+  if (isPlayerInSafeZone(first) || isPlayerInSafeZone(second)) return false;
   const firstDuel = getPlayerDuel(first);
   const secondDuel = getPlayerDuel(second);
   if (!firstDuel && !secondDuel) return !areAllies(first, second);
@@ -213,15 +219,19 @@ function constrainPlayerPosition(player, x, y) {
 }
 
 function randomPlayerPosition(ignoredDuelId = null) {
-  for (let attempt = 0; attempt < 30; attempt++) {
-    const position = randomPosition();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const distance = Math.sqrt(0.5 + Math.random() * 0.5) * (safeZone.radius - 32);
+    const position = {
+      x: safeZone.x + Math.cos(angle) * distance,
+      y: safeZone.y + Math.sin(angle) * distance,
+    };
     const insideDuel = [...duels.values()].some((duel) =>
       duel.id !== ignoredDuelId
       && Math.hypot(position.x - duel.x, position.y - duel.y) < duel.radius + 16);
     if (!insideDuel) return position;
   }
-  const fallback = randomPosition();
-  return constrainPlayerPosition({ duelId: null }, fallback.x, fallback.y);
+  return { x: safeZone.x, y: safeZone.y };
 }
 
 function playerDashCooldownMs(player) {
@@ -467,6 +477,9 @@ function createDuel(challenger, target) {
   const y = (challenger.y + target.y) / 2;
   if (x < duelRadius + 32 || x > arenaSize - duelRadius - 32
     || y < duelRadius + 32 || y > arenaSize - duelRadius - 32) return "out-of-bounds";
+  if (Math.hypot(x - safeZone.x, y - safeZone.y) < safeZone.radius + duelRadius + 32) {
+    return "safe-zone";
+  }
   if ([...duels.values()].some((duel) =>
     Math.hypot(duel.x - x, duel.y - y) < duel.radius + duelRadius + 32)) {
     return "arena-occupied";
@@ -590,6 +603,14 @@ function regenerateInSanctuary(elapsedSeconds) {
   for (const player of Object.values(players)) {
     if (!isPlayerInWeatherZone(player, "sanctuary") || player.hp >= maxHpFor(player)) continue;
     player.hp = Math.min(maxHpFor(player), player.hp + 5 * elapsedSeconds);
+  }
+}
+
+function regenerateInSafeZone(elapsedSeconds) {
+  if (elapsedSeconds <= 0) return;
+  for (const player of Object.values(players)) {
+    if (!isPlayerInSafeZone(player) || player.hp >= maxHpFor(player)) continue;
+    player.hp = Math.min(maxHpFor(player), player.hp + 10 * elapsedSeconds);
   }
 }
 
@@ -746,7 +767,7 @@ function updateWorldBoss(now) {
   const boss = worldBoss;
   const affectedPlayerIds = [];
   for (const target of Object.values(players)) {
-    if (getPlayerDuel(target)) continue;
+    if (getPlayerDuel(target) || isPlayerInSafeZone(target)) continue;
     if (Math.hypot(target.x - boss.x, target.y - boss.y) > boss.attackRadius) continue;
     if (hasActiveBuff(target, "shield", now)) {
       consumeShield(target);
@@ -1426,7 +1447,8 @@ io.on("connection", (socket) => {
   socket.on("enemyContact", () => {
     const player = players[socket.id];
     const now = Date.now();
-    if (!player || getPlayerDuel(player) || now < player.enemyContactCooldownUntil) return;
+    if (!player || getPlayerDuel(player) || isPlayerInSafeZone(player)
+      || now < player.enemyContactCooldownUntil) return;
     if (now < (player.invulnerableUntil ?? 0)) return;
     if (hasActiveBuff(player, "shield", now)) {
       player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
@@ -1656,6 +1678,7 @@ setInterval(() => {
   updateWeatherZones(now);
   updateTemporaryBuffs(now);
   updateMagnetOrbs();
+  regenerateInSafeZone(elapsedSeconds);
   regenerateInSanctuary(elapsedSeconds);
   updateWorldBoss(now);
   if (now - lastWeatherBroadcastAt >= 100) {

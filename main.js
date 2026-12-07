@@ -15,6 +15,7 @@ import {
   drawJumpTrail,
   drawPillars,
   drawPortals,
+  drawSafeZone,
   drawTreasureChest,
   drawWeatherZones,
   drawWorldBoss,
@@ -22,6 +23,7 @@ import {
   drawWorldBossWarning,
   JUMP_PADS,
   PORTALS,
+  SAFE_ZONE,
 } from "./graphics.js";
 import { SoundFX } from "./sound.js";
 
@@ -242,6 +244,8 @@ function resetGame() {
   activeDashId = null;
   dashHadKill = false;
   gameOver = false;
+  keys.clear();
+  closeChat();
 }
 
 function canvasPoint(event) {
@@ -388,20 +392,30 @@ function isPositionInWeatherZone(position, type) {
     && (position.x - zone.x) ** 2 + (position.y - zone.y) ** 2 <= zone.radius ** 2);
 }
 
+function isPositionInSafeZone(position) {
+  return Boolean(position)
+    && (position.x - SAFE_ZONE.x) ** 2 + (position.y - SAFE_ZONE.y) ** 2 <= SAFE_ZONE.radius ** 2;
+}
+
 function drawWeatherBadge(position, time) {
   if (!position) return;
+  const safe = isPositionInSafeZone(position);
   const zone = weatherZones.find((candidate) =>
     (position.x - candidate.x) ** 2 + (position.y - candidate.y) ** 2 <= candidate.radius ** 2);
-  const badge = WEATHER_BADGES[zone?.type];
+  const badge = safe
+    ? { label: "En sécurité", color: "#69ffb5", shield: true }
+    : WEATHER_BADGES[zone?.type];
   if (!badge) return;
 
   ctx.save();
   ctx.font = "bold 10px system-ui, sans-serif";
   const width = ctx.measureText(badge.label).width + 34;
   const height = 26;
-  const centerX = canvas.width < 640 ? canvas.width / 2 : canvas.width - 66;
+  const centerX = canvas.width < 640
+    ? canvas.width / 2
+    : safe ? canvas.width * 2 / 3 : canvas.width - 66;
   const x = centerX - width / 2;
-  const y = 9;
+  const y = safe ? 54 : 9;
   ctx.fillStyle = "rgba(5, 12, 21, 0.88)";
   ctx.fillRect(x, y, width, height);
   ctx.strokeStyle = badge.color;
@@ -411,9 +425,21 @@ function drawWeatherBadge(position, time) {
   ctx.fillStyle = badge.color;
   ctx.shadowColor = badge.color;
   ctx.shadowBlur = 8 + Math.sin(time * 4) * 2;
-  ctx.beginPath();
-  ctx.arc(x + 11, y + height / 2, 3, 0, Math.PI * 2);
-  ctx.fill();
+  if (badge.shield) {
+    ctx.beginPath();
+    ctx.moveTo(x + 11, y + 5);
+    ctx.lineTo(x + 17, y + 7);
+    ctx.lineTo(x + 16, y + 14);
+    ctx.lineTo(x + 11, y + 19);
+    ctx.lineTo(x + 6, y + 14);
+    ctx.lineTo(x + 5, y + 7);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.arc(x + 11, y + height / 2, 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.shadowBlur = 0;
   ctx.textAlign = "left";
   ctx.fillText(badge.label, x + 20, y + 17);
@@ -978,6 +1004,15 @@ function drawMinimap(time = 0) {
       ctx.fill();
     }
   }
+  const safeX = x + 5 + SAFE_ZONE.x / WORLD_SIZE * (width - 10);
+  const safeY = y + 5 + SAFE_ZONE.y / WORLD_SIZE * (height - 10);
+  ctx.fillStyle = "#69ffb5";
+  ctx.shadowColor = "#3fffc2";
+  ctx.shadowBlur = 7;
+  ctx.beginPath();
+  ctx.arc(safeX, safeY, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
   ctx.textAlign = "left";
   ctx.fillStyle = "#a9c5d0";
   ctx.font = "10px system-ui, sans-serif";
@@ -1774,6 +1809,11 @@ function applyPlayerDamage(message) {
     player.hp = message.targetHp;
     player.x = message.targetX;
     player.y = message.targetY;
+    if (message.defeated || player.hp <= 0) {
+      gameOver = player.hp <= 0;
+      keys.clear();
+      closeChat();
+    }
   }
   if (message.attackerId === localPlayerId) {
     player.hp = message.attackerHp;
@@ -1908,10 +1948,12 @@ function openChat() {
 
 function closeChat() {
   chatOpen = false;
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !gameOver && player.hp > 0
+    && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen);
+  chatInput.blur();
+  chatInput.value = "";
   chatForm.hidden = true;
   chatHint.hidden = false;
-  chatInput.value = "";
   canvas.focus();
 }
 
@@ -2257,7 +2299,11 @@ function frame(time) {
       dashHadKill = false;
     }
 
-    if (player.hp === 0) gameOver = true;
+    if (player.hp <= 0 && !gameOver) {
+      gameOver = true;
+      keys.clear();
+      closeChat();
+    }
   }
 
   shake = Math.max(0, shake - frameDt * 30);
@@ -2297,6 +2343,7 @@ function frame(time) {
   const viewHeight = canvas.height / camera.scale;
   drawPillars(ctx, camera.x, camera.y, viewWidth, viewHeight, animationTime);
   drawWeatherZones(ctx, weatherZones, animationTime);
+  drawSafeZone(ctx, animationTime);
   drawWorldBossWarning(ctx, worldBossWarning, animationTime);
   drawWorldBoss(ctx, worldBoss, animationTime);
   drawJumpPads(ctx, animationTime);
