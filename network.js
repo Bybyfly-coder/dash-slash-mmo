@@ -43,6 +43,7 @@ export class Network {
     this.socket.on("abilityRejected", (message) => handlers.abilityRejected(message));
     this.socket.on("cosmeticPurchaseResult", (message) => handlers.cosmeticPurchaseResult(message));
     this.socket.on("cosmeticPurchaseRejected", (message) => handlers.cosmeticPurchaseRejected(message));
+    this.socket.on("achievementUnlocked", (message) => handlers.achievementUnlocked(message));
     this.socket.on("disconnect", () => handlers.disconnect());
   }
 

@@ -65,6 +65,17 @@ const shopClose = document.querySelector("#shop-close");
 const shopTabs = document.querySelector(".shop-tabs");
 const shopStatus = document.querySelector("#shop-status");
 const shopItems = document.querySelector("#shop-items");
+const profileToggle = document.querySelector("#profile-toggle");
+const profilePanel = document.querySelector("#profile-panel");
+const profileClose = document.querySelector("#profile-close");
+const profilePseudo = document.querySelector("#profile-pseudo");
+const profileClass = document.querySelector("#profile-class");
+const profileClan = document.querySelector("#profile-clan");
+const profileStats = document.querySelector("#profile-stats");
+const profileAchievements = document.querySelector("#profile-achievements");
+const achievementToast = document.querySelector("#achievement-toast");
+const achievementToastTitle = document.querySelector("#achievement-toast-title");
+const achievementToastReward = document.querySelector("#achievement-toast-reward");
 const skillTreeStatus = document.createElement("p");
 skillTreeStatus.className = "skill-tree-status";
 skillTreeBranches.after(skillTreeStatus);
@@ -91,6 +102,14 @@ const WEATHER_BADGES = {
   fog: { label: "BRUME", color: "#d0dbe7" },
   sanctuary: { label: "SOURCE SACRÉE", color: "#f5d274" },
 };
+const ACHIEVEMENTS = [
+  { id: "first_blood", title: "Premier Sang", requirement: "1 élimination", rewardGold: 50 },
+  { id: "slayer", title: "Sans Pitié", requirement: "25 éliminations", rewardGold: 200 },
+  { id: "boss_hunter", title: "Tueur de Colosse", requirement: "Vaincre un boss", rewardGold: 150 },
+  { id: "duelist", title: "Maître Duelliste", requirement: "5 duels gagnés", rewardGold: 200 },
+  { id: "treasure", title: "Chasseur de Trésors", requirement: "15 coffres ouverts", rewardGold: 150 },
+  { id: "veteran", title: "Légende de l'Arène", requirement: "Atteindre le niveau 10", rewardGold: 500 },
+];
 const player = new Player(WORLD_SIZE / 2, WORLD_SIZE / 2);
 const enemies = [];
 const particles = [];
@@ -152,8 +171,12 @@ let skillTreeOpen = false;
 let clanPanelOpen = false;
 let pauseMenuOpen = false;
 let shopOpen = false;
+let profileOpen = false;
 let shopTab = "skin";
 let shopSnapshotKey = "";
+let profileSnapshotKey = "";
+let achievementToastTimer = null;
+const achievementToastQueue = [];
 let pendingClanTag = null;
 const pendingCosmeticPurchases = new Set();
 let selectedClass = Object.hasOwn(CLASSES, localStorage.getItem("dash-slash-class"))
@@ -249,13 +272,14 @@ function burst(x, y, angle = 0, color = null, count = 12) {
 }
 
 function togglePause(open = !pauseMenuOpen) {
+  if (open && profileOpen) toggleProfile(false);
   if (open && shopOpen) toggleShop(false);
   pauseMenuOpen = joined && open;
   pauseMenu.hidden = !pauseMenuOpen;
   pauseToggle.setAttribute("aria-expanded", String(pauseMenuOpen));
   keys.clear();
   mobileControls.setGameActive(
-    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen,
+    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen,
   );
   if (pauseMenuOpen) {
     pauseResume.focus();
@@ -1092,7 +1116,132 @@ function syncShopInventory(local) {
   shopSnapshotKey = signature;
 }
 
+function profileSignature(local = localPlayerData) {
+  const stats = local?.stats ?? {};
+  return JSON.stringify([
+    local?.pseudo,
+    local?.playerClass,
+    local?.clanTag,
+    local?.level,
+    stats.kills,
+    stats.deaths,
+    stats.kdRatio,
+    stats.bossKills,
+    stats.duelsWon,
+    stats.chestsOpened,
+    local?.achievements ?? [],
+  ]);
+}
+
+function renderProfile() {
+  const local = localPlayerData;
+  if (!local) return;
+  const stats = local.stats ?? {};
+  const kills = Number.isSafeInteger(stats.kills) ? stats.kills : 0;
+  const deaths = Number.isSafeInteger(stats.deaths) ? stats.deaths : 0;
+  const ratio = Number.isFinite(stats.kdRatio)
+    ? stats.kdRatio
+    : kills / Math.max(1, deaths);
+
+  profilePseudo.textContent = local.pseudo ?? "Joueur";
+  profileClass.textContent = CLASSES[local.playerClass]?.name ?? "Inconnue";
+  profileClan.textContent = local.clanTag ? `[${local.clanTag}]` : "Aucun clan";
+  profileStats.replaceChildren();
+
+  const statRows = [
+    ["Éliminations", kills.toLocaleString("fr-FR")],
+    ["Morts", deaths.toLocaleString("fr-FR")],
+    ["Ratio K/D", ratio.toFixed(2)],
+    ["Boss vaincus", (stats.bossKills ?? 0).toLocaleString("fr-FR")],
+    ["Duels gagnés", (stats.duelsWon ?? 0).toLocaleString("fr-FR")],
+    ["Coffres ouverts", (stats.chestsOpened ?? 0).toLocaleString("fr-FR")],
+  ];
+  for (const [label, value] of statRows) {
+    const card = document.createElement("article");
+    card.className = "profile-stat";
+    const name = document.createElement("span");
+    name.textContent = label;
+    const total = document.createElement("strong");
+    total.textContent = value;
+    card.append(name, total);
+    profileStats.append(card);
+  }
+
+  const unlockedAchievements = new Set(local.achievements ?? []);
+  profileAchievements.replaceChildren();
+  for (const achievement of ACHIEVEMENTS) {
+    const unlocked = unlockedAchievements.has(achievement.id);
+    const card = document.createElement("article");
+    card.className = `profile-achievement ${unlocked ? "unlocked" : "locked"}`;
+    const title = document.createElement("strong");
+    title.textContent = achievement.title;
+    const details = document.createElement("span");
+    details.textContent = `${achievement.requirement} · +${achievement.rewardGold} 🪙${unlocked ? " · Débloqué" : ""}`;
+    card.append(title, details);
+    profileAchievements.append(card);
+  }
+  profileSnapshotKey = profileSignature(local);
+}
+
+function syncProfile() {
+  const signature = profileSignature();
+  if (profileOpen && signature !== profileSnapshotKey) renderProfile();
+  profileSnapshotKey = signature;
+}
+
+function showNextAchievementToast() {
+  const achievement = achievementToastQueue.shift();
+  if (!achievement) {
+    achievementToastTimer = null;
+    return;
+  }
+  achievementToastTitle.textContent = achievement.title;
+  achievementToastReward.textContent = `+${achievement.rewardGold} pièces d’or`;
+  achievementToast.hidden = false;
+  achievementToast.classList.remove("achievement-toast-show");
+  void achievementToast.offsetWidth;
+  achievementToast.classList.add("achievement-toast-show");
+  achievementToastTimer = window.setTimeout(() => {
+    achievementToast.hidden = true;
+    achievementToast.classList.remove("achievement-toast-show");
+    achievementToastTimer = null;
+    showNextAchievementToast();
+  }, 4000);
+}
+
+function queueAchievementToast(message) {
+  if (typeof message?.title !== "string"
+    || !Number.isSafeInteger(message.rewardGold)
+    || message.rewardGold < 0) return;
+  achievementToastQueue.push({
+    title: message.title,
+    rewardGold: message.rewardGold,
+  });
+  if (achievementToastTimer === null) showNextAchievementToast();
+}
+
+function toggleProfile(open = !profileOpen) {
+  if (open && shopOpen) toggleShop(false);
+  if (open && clanPanelOpen) toggleClanPanel(false);
+  if (open && skillTreeOpen) toggleSkillTree(false);
+  if (open && pauseMenuOpen) togglePause(false);
+  profileOpen = joined && !spectatorMode && open;
+  profilePanel.hidden = !profileOpen;
+  profileToggle.setAttribute("aria-expanded", String(profileOpen));
+  mobileControls.setGameActive(
+    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen,
+  );
+  if (profileOpen) {
+    keys.clear();
+    renderProfile();
+    profileClose.focus();
+  } else {
+    profileToggle.focus();
+  }
+}
+
 function toggleShop(open = !shopOpen) {
+  if (open && profileOpen) toggleProfile(false);
   if (open && clanPanelOpen) toggleClanPanel(false);
   if (open && skillTreeOpen) toggleSkillTree(false);
   if (open && pauseMenuOpen) togglePause(false);
@@ -1100,7 +1249,7 @@ function toggleShop(open = !shopOpen) {
   shopPanel.hidden = !shopOpen;
   shopToggle.setAttribute("aria-expanded", String(shopOpen));
   mobileControls.setGameActive(
-    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen,
+    joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen,
   );
   if (shopOpen) {
     keys.clear();
@@ -1114,10 +1263,11 @@ function toggleShop(open = !shopOpen) {
 }
 
 function toggleSkillTree(open = !skillTreeOpen) {
+  if (open && profileOpen) toggleProfile(false);
   if (open && shopOpen) toggleShop(false);
   if (open && clanPanelOpen) toggleClanPanel(false);
   skillTreeOpen = joined && open;
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen);
   skillTree.hidden = !skillTreeOpen;
   if (skillTreeOpen) {
     renderSkillTree();
@@ -1128,12 +1278,13 @@ function toggleSkillTree(open = !skillTreeOpen) {
 }
 
 function toggleClanPanel(open = !clanPanelOpen) {
+  if (open && profileOpen) toggleProfile(false);
   if (open && shopOpen) toggleShop(false);
   if (open && skillTreeOpen) toggleSkillTree(false);
   clanPanelOpen = joined && !spectatorMode && open;
   clanPanel.hidden = !clanPanelOpen;
   clanToggle.setAttribute("aria-expanded", String(clanPanelOpen));
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !chatOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen);
   if (clanPanelOpen) {
     keys.clear();
     clanTagInput.value = localPlayerData?.clanTag ?? "";
@@ -1281,6 +1432,8 @@ pauseClose.addEventListener("click", () => togglePause(false));
 pauseResume.addEventListener("click", () => togglePause(false));
 shopToggle.addEventListener("click", () => toggleShop());
 shopClose.addEventListener("click", () => toggleShop(false));
+profileToggle.addEventListener("click", () => toggleProfile());
+profileClose.addEventListener("click", () => toggleProfile(false));
 shopTabs.addEventListener("click", (event) => {
   const tab = event.target.closest("[data-shop-tab]");
   if (!tab || !["skin", "mount"].includes(tab.dataset.shopTab)) return;
@@ -1350,6 +1503,8 @@ function connectToArena(pseudo, pin, isSpectator = false) {
         clanToggle.hidden = true;
         shopToggle.hidden = true;
         goldCounter.hidden = true;
+        profileToggle.hidden = true;
+        profilePanel.hidden = true;
         shopPanel.hidden = true;
         chatPanel.hidden = true;
         syncSpectatorTarget();
@@ -1396,7 +1551,9 @@ function connectToArena(pseudo, pin, isSpectator = false) {
       localPlayerData = local;
       shopToggle.hidden = false;
       goldCounter.hidden = false;
+      profileToggle.hidden = false;
       syncShopInventory(local);
+      syncProfile();
       if (pendingClanTag !== null && local.clanTag === pendingClanTag) {
         clanStatus.textContent = pendingClanTag
           ? `Vous avez rejoint le clan [${pendingClanTag}].`
@@ -1486,6 +1643,7 @@ function connectToArena(pseudo, pin, isSpectator = false) {
         : "Cet objet ne peut pas être acheté.";
       if (shopOpen) renderShopItems();
     },
+    achievementUnlocked: (message) => queueAchievementToast(message),
     skillUnlocked: (message) => {
       if (message?.playerClass === selectedClass) {
         skillPoints = message.skillPoints;
@@ -1750,7 +1908,7 @@ function openChat() {
 
 function closeChat() {
   chatOpen = false;
-  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen);
+  mobileControls.setGameActive(joined && !spectatorMode && !skillTreeOpen && !clanPanelOpen && !pauseMenuOpen && !shopOpen && !profileOpen);
   chatForm.hidden = true;
   chatHint.hidden = false;
   chatInput.value = "";
@@ -1766,7 +1924,7 @@ chatForm.addEventListener("submit", (event) => {
 
 window.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
-  if (joined && !spectatorMode && event.key === "Enter" && !chatOpen && !clanPanelOpen && !shopOpen) {
+  if (joined && !spectatorMode && event.key === "Enter" && !chatOpen && !clanPanelOpen && !shopOpen && !profileOpen) {
     event.preventDefault();
     openChat();
     return;
@@ -1818,6 +1976,14 @@ window.addEventListener("keydown", (event) => {
     keys.clear();
     return;
   }
+  if (profileOpen) {
+    if (event.key === "Escape" || key === "p") {
+      event.preventDefault();
+      toggleProfile(false);
+    }
+    keys.clear();
+    return;
+  }
   if (pauseMenuOpen) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -1860,6 +2026,11 @@ window.addEventListener("keydown", (event) => {
     toggleShop();
     return;
   }
+  if (joined && key === "p" && !(event.target instanceof HTMLInputElement)) {
+    event.preventDefault();
+    toggleProfile();
+    return;
+  }
   if (joined && key === "g" && event.target !== clanTagInput) {
     event.preventDefault();
     toggleClanPanel();
@@ -1891,7 +2062,7 @@ window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase())
 window.addEventListener("blur", () => keys.clear());
 
 function startDashAt(x, y) {
-  if (!joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || jumpFlight) return;
+  if (!joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || profileOpen || jumpFlight) return;
   player.aim(x, y);
   if (player.startDash(x, y, WORLD_SIZE, WORLD_SIZE)) {
     addSlashEffect(player.dash, player.color, false, player.activeBuff === "giant");
@@ -1921,7 +2092,7 @@ canvas.addEventListener("mousemove", (event) => {
 });
 
 canvas.addEventListener("mousedown", (event) => {
-  if (event.button !== 0 || !joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || jumpFlight) return;
+  if (event.button !== 0 || !joined || spectatorMode || gameOver || chatOpen || pauseMenuOpen || shopOpen || profileOpen || jumpFlight) return;
   mouse = canvasPoint(event);
   const camera = cameraPosition();
   const { x: worldX, y: worldY } = screenToWorld(mouse, camera);

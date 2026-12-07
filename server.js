@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,9 +37,19 @@ const skillDefinitions = {
   mirrorShield: { level: 3, cooldownMs: 8000, activeMs: 2000 },
   tripleDash: { level: 5, cooldownMs: 12000, activeMs: 4000 },
 };
+const achievementDefinitions = [
+  { id: "first_blood", title: "Premier Sang", rewardGold: 50, unlocked: (player) => player.stats.kills >= 1 },
+  { id: "slayer", title: "Sans Pitié", rewardGold: 200, unlocked: (player) => player.stats.kills >= 25 },
+  { id: "boss_hunter", title: "Tueur de Colosse", rewardGold: 150, unlocked: (player) => player.stats.bossKills >= 1 },
+  { id: "duelist", title: "Maître Duelliste", rewardGold: 200, unlocked: (player) => player.stats.duelsWon >= 5 },
+  { id: "treasure", title: "Chasseur de Trésors", rewardGold: 150, unlocked: (player) => player.stats.chestsOpened >= 15 },
+  { id: "veteran", title: "Légende de l'Arène", rewardGold: 500, unlocked: (player) => player.level >= 10 },
+];
+const achievementIds = new Set(achievementDefinitions.map(({ id }) => id));
 const publicDir = path.join(__dirname, "public");
 const staticDir = existsSync(publicDir) ? publicDir : __dirname;
 const port = Number(process.env.PORT) || 3000;
+const adminKey = process.env.ADMIN_KEY?.trim() || null;
 const players = Object.create(null);
 const accounts = Object.create(null);
 const duels = new Map();
@@ -233,6 +244,49 @@ function hasActiveBuff(player, buff, now = Date.now()) {
   return player.activeBuff === buff && player.buffEndTime > now;
 }
 
+function normalizePlayerStats(stats = {}) {
+  if (!stats || typeof stats !== "object") stats = {};
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const normalized = {
+    kills: count(stats.kills),
+    deaths: count(stats.deaths),
+    bossKills: count(stats.bossKills),
+    duelsWon: count(stats.duelsWon),
+    chestsOpened: count(stats.chestsOpened),
+  };
+  normalized.kdRatio = Number(
+    (normalized.kills / Math.max(1, normalized.deaths)).toFixed(2),
+  );
+  return normalized;
+}
+
+function normalizeAchievements(achievements) {
+  if (!Array.isArray(achievements)) return [];
+  return [...new Set(achievements.filter((id) => achievementIds.has(id)))];
+}
+
+function unlockEligibleAchievements(player) {
+  player.stats = normalizePlayerStats(player.stats);
+  player.achievements = normalizeAchievements(player.achievements);
+  for (const achievement of achievementDefinitions) {
+    if (player.achievements.includes(achievement.id) || !achievement.unlocked(player)) continue;
+    player.achievements.push(achievement.id);
+    player.gold += achievement.rewardGold;
+    io.to(player.id).emit("achievementUnlocked", {
+      title: achievement.title,
+      rewardGold: achievement.rewardGold,
+    });
+    saveAccountProgress(player);
+  }
+}
+
+function incrementPlayerStat(player, stat) {
+  player.stats = normalizePlayerStats(player.stats);
+  player.stats[stat]++;
+  player.stats = normalizePlayerStats(player.stats);
+  unlockEligibleAchievements(player);
+}
+
 function saveAccountProgress(player) {
   const account = accounts[player.pseudo];
   if (!account) return;
@@ -249,6 +303,126 @@ function saveAccountProgress(player) {
   account.equippedSkin = player.equippedSkin;
   account.ownedMounts = [...player.ownedMounts];
   account.equippedMount = player.equippedMount;
+  account.stats = normalizePlayerStats(player.stats);
+  account.achievements = normalizeAchievements(player.achievements);
+}
+
+function emitPrivateSystemMessage(socket, text) {
+  socket.emit("chatBroadcast", {
+    pseudo: "Arène",
+    text,
+    color: "#ffd36b",
+  });
+}
+
+function isValidAdminKey(candidate) {
+  if (!adminKey) return false;
+  const candidateBytes = Buffer.from(candidate);
+  const configuredBytes = Buffer.from(adminKey);
+  return candidateBytes.length === configuredBytes.length
+    && timingSafeEqual(candidateBytes, configuredBytes);
+}
+
+function handleAdminChatCommand(socket, player, parts) {
+  const [command, ...args] = parts;
+  if (command === "/admin") {
+    if (!adminKey) {
+      emitPrivateSystemMessage(socket, "Mode Admin désactivé : configurez ADMIN_KEY côté serveur.");
+    } else if (args.length !== 1 || !args[0]) {
+      emitPrivateSystemMessage(socket, "Utilisation : /admin <mot_de_passe>");
+    } else if (!isValidAdminKey(args[0])) {
+      emitPrivateSystemMessage(socket, "Mot de passe Admin incorrect.");
+    } else {
+      player.isAdmin = true;
+      emitPrivateSystemMessage(socket, "Mode Admin activé");
+    }
+    return true;
+  }
+
+  if (!["/gold", "/level", "/boss", "/heal", "/tp"].includes(command)) return false;
+  if (!player.isAdmin) {
+    emitPrivateSystemMessage(socket, "Commande réservée au mode Admin.");
+    return true;
+  }
+
+  if (command === "/gold") {
+    const amount = args.length === 1 ? Number(args[0]) : NaN;
+    if (!Number.isSafeInteger(amount) || amount <= 0
+      || !Number.isSafeInteger(player.gold + amount)) {
+      emitPrivateSystemMessage(socket, "Utilisation : /gold <montant positif>");
+      return true;
+    }
+    player.gold += amount;
+    saveAccountProgress(player);
+    io.emit("players", Object.values(players));
+    emitPrivateSystemMessage(socket, `+${amount} pièces d’or.`);
+    return true;
+  }
+
+  if (command === "/level") {
+    const level = args.length === 1 ? Number(args[0]) : NaN;
+    const experience = level * (level - 1) * 50;
+    if (!Number.isSafeInteger(level) || level < 1 || !Number.isSafeInteger(experience)) {
+      emitPrivateSystemMessage(socket, "Utilisation : /level <niveau positif valide>");
+      return true;
+    }
+    const classData = CLASSES[player.playerClass];
+    const pointsEarned = (level - 1) * (classData.skillPointsPerLevel ?? 1);
+    const pointsSpent = player.unlockedSkills.reduce(
+      (total, skillId) => total + (getClassSkill(player, skillId)?.skillPointCost ?? 0),
+      0,
+    );
+    player.level = level;
+    player.xp = experience;
+    player.skillPoints = Math.max(0, pointsEarned - pointsSpent);
+    unlockEligibleAchievements(player);
+    saveAccountProgress(player);
+    io.emit("players", Object.values(players));
+    emitPrivateSystemMessage(socket, `Niveau fixé à ${level}.`);
+    return true;
+  }
+
+  if (command === "/boss") {
+    if (args.length !== 0) {
+      emitPrivateSystemMessage(socket, "Utilisation : /boss");
+      return true;
+    }
+    if (worldBoss) {
+      emitPrivateSystemMessage(socket, "Un Boss Mondial est déjà actif.");
+    } else {
+      spawnWorldBoss(Date.now());
+      emitPrivateSystemMessage(socket, "Colosse d’Obsidienne invoqué.");
+    }
+    return true;
+  }
+
+  if (command === "/heal") {
+    if (args.length !== 0) {
+      emitPrivateSystemMessage(socket, "Utilisation : /heal");
+      return true;
+    }
+    player.hp = maxHpFor(player);
+    saveAccountProgress(player);
+    io.emit("players", Object.values(players));
+    emitPrivateSystemMessage(socket, "Vos PV ont été restaurés.");
+    return true;
+  }
+
+  if (command === "/tp") {
+    const x = args.length === 2 ? Number(args[0]) : NaN;
+    const y = args.length === 2 ? Number(args[1]) : NaN;
+    if (!isCoordinate(x) || !isCoordinate(y)) {
+      emitPrivateSystemMessage(socket, "Utilisation : /tp <x> <y> (0–3000)");
+      return true;
+    }
+    Object.assign(player, constrainPlayerPosition(player, x, y));
+    saveAccountProgress(player);
+    io.emit("players", Object.values(players));
+    emitPrivateSystemMessage(socket, `Téléporté en ${Math.round(player.x)}, ${Math.round(player.y)}.`);
+    return true;
+  }
+
+  return false;
 }
 
 function dismountForCombat(player, now = Date.now()) {
@@ -270,6 +444,7 @@ function finishDuel(duel, winner, reason) {
   }
 
   if (winner && players[winner.id] === winner) {
+    incrementPlayerStat(winner, "duelsWon");
     winner.gold += 100;
     addExperience(winner, 100);
     saveAccountProgress(winner);
@@ -357,6 +532,7 @@ function addExperience(player, amount) {
     player.skillPoints++;
     player.hp = maxHpFor(player);
   }
+  unlockEligibleAchievements(player);
 }
 
 function collectOrbForPlayer(player, orbIndex, emitOrbList = true) {
@@ -498,6 +674,7 @@ function defeatWorldBoss(boss) {
     .sort((a, b) => b.damage - a.damage);
   const topAttacker = participants[0] ?? null;
   for (const participant of participants) {
+    incrementPlayerStat(participant.player, "bossKills");
     addExperience(participant.player, 300);
     if (participant === topAttacker) addExperience(participant.player, 500);
     saveAccountProgress(participant.player);
@@ -585,6 +762,7 @@ function updateWorldBoss(now) {
     target.hp = Math.max(0, target.hp - damage);
     const defeated = target.hp === 0;
     if (defeated) {
+      incrementPlayerStat(target, "deaths");
       target.killStreak = 0;
       target.bounty = 0;
       Object.assign(target, randomPlayerPosition(), { hp: maxHpFor(target) });
@@ -729,7 +907,7 @@ function applySkillEffect(player, skill, x, y, angle, cooldownMs) {
 }
 
 function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
-  if (!canPlayersFight(attacker, target)) return;
+  if (target.hp <= 0 || !canPlayersFight(attacker, target)) return;
   const now = Date.now();
   if (hasActiveBuff(target, "shield", now)) {
     consumeShield(target);
@@ -771,6 +949,8 @@ function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
   const duel = getPlayerDuel(attacker);
   const duelWinner = duel && duel === getPlayerDuel(target) ? duel : null;
   if (defeated) {
+    incrementPlayerStat(target, "deaths");
+    incrementPlayerStat(attacker, "kills");
     const claimedBounty = target.bounty ?? 0;
     target.killStreak = 0;
     target.bounty = 0;
@@ -885,6 +1065,7 @@ function resolveChestHits(attacker, dash) {
     if (chest.hp > 0) continue;
 
     chests.splice(index, 1);
+    incrementPlayerStat(attacker, "chestsOpened");
     attacker.gold += 15;
     attacker.activeBuff = chestBuffs[Math.floor(Math.random() * chestBuffs.length)];
     attacker.buffEndTime = Date.now() + chestBuffDurationMs;
@@ -984,6 +1165,8 @@ io.use((socket, next) => {
 
   if (account) {
     account.gold = Number.isSafeInteger(account.gold) && account.gold >= 0 ? account.gold : 0;
+    account.stats = normalizePlayerStats(account.stats);
+    account.achievements = normalizeAchievements(account.achievements);
     account.ownedSkins = [...new Set([
       "default",
       ...(Array.isArray(account.ownedSkins) ? account.ownedSkins : []),
@@ -1017,6 +1200,8 @@ io.use((socket, next) => {
       equippedSkin: "default",
       ownedMounts: [],
       equippedMount: null,
+      stats: normalizePlayerStats(),
+      achievements: [],
     };
   }
 
@@ -1058,6 +1243,8 @@ io.on("connection", (socket) => {
     equippedSkin: account?.equippedSkin ?? "default",
     ownedMounts: [...(account?.ownedMounts ?? [])],
     equippedMount: account?.equippedMount ?? null,
+    stats: normalizePlayerStats(account?.stats),
+    achievements: normalizeAchievements(account?.achievements),
     isMounted: false,
     moveSpeedMultiplier: 1,
     mountDisabledUntil: 0,
@@ -1078,6 +1265,9 @@ io.on("connection", (socket) => {
     activeDashes: [],
     positionHistory: [],
   };
+  // Keep the session privilege out of the public player snapshots.
+  Object.defineProperty(players[socket.id], "isAdmin", { value: false, writable: true });
+  unlockEligibleAchievements(players[socket.id]);
   socket.emit("orbs", orbs);
   socket.emit("chests", chestSnapshot());
   socket.emit("weatherZones", weatherZoneSnapshot());
@@ -1097,7 +1287,9 @@ io.on("connection", (socket) => {
     lastChatMessageAt = now;
 
     const player = players[socket.id];
-    if (player) io.emit("chatBroadcast", { pseudo: player.pseudo, text, color: player.color });
+    if (!player) return;
+    if (handleAdminChatCommand(socket, player, text.split(/\s+/))) return;
+    io.emit("chatBroadcast", { pseudo: player.pseudo, text, color: player.color });
   });
 
   socket.on("setClan", (requestedTag) => {
@@ -1244,7 +1436,9 @@ io.on("connection", (socket) => {
 
     player.enemyContactCooldownUntil = now + enemyContactCooldownMs;
     dismountForCombat(player, now);
+    const wasAlive = player.hp > 0;
     player.hp = Math.max(0, player.hp - enemyContactDamage);
+    if (wasAlive && player.hp === 0) incrementPlayerStat(player, "deaths");
     saveAccountProgress(player);
     io.emit("playerDamaged", {
       attackerId: "enemy",

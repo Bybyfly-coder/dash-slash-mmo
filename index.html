@@ -54,6 +54,30 @@
         <button id="clan-toggle" class="clan-toggle" type="button" aria-expanded="false" aria-controls="clan-panel">Clan [G]</button>
         <button id="shop-toggle" class="shop-toggle" type="button" aria-expanded="false" aria-controls="shop-panel" hidden>Boutique [B]</button>
         <output id="gold-counter" class="gold-counter" aria-label="Pièces d'or" hidden>🪙 <span id="gold-count">0</span></output>
+        <button id="profile-toggle" class="profile-toggle" type="button" aria-expanded="false" aria-controls="profile-panel" hidden>Profil [P]</button>
+        <section id="profile-panel" class="profile-panel" aria-labelledby="profile-title" aria-modal="true" role="dialog" hidden>
+          <header class="profile-panel-header">
+            <div>
+              <p class="profile-eyebrow">Dossier d’arène</p>
+              <h2 id="profile-title">Profil du joueur</h2>
+            </div>
+            <button id="profile-close" type="button" aria-label="Fermer le profil">×</button>
+          </header>
+          <dl class="profile-identity">
+            <div><dt>Pseudo</dt><dd id="profile-pseudo">—</dd></div>
+            <div><dt>Classe</dt><dd id="profile-class">—</dd></div>
+            <div><dt>Clan</dt><dd id="profile-clan">—</dd></div>
+          </dl>
+          <h3 class="profile-section-title">Statistiques</h3>
+          <div id="profile-stats" class="profile-stats"></div>
+          <h3 class="profile-section-title">Succès</h3>
+          <div id="profile-achievements" class="profile-achievements"></div>
+        </section>
+        <div id="achievement-toast" class="achievement-toast" role="status" aria-live="polite" aria-atomic="true" hidden>
+          <span class="achievement-toast-eyebrow">Succès débloqué</span>
+          <strong id="achievement-toast-title"></strong>
+          <span id="achievement-toast-reward"></span>
+        </div>
         <section id="shop-panel" class="shop-panel" aria-labelledby="shop-title" aria-modal="true" role="dialog" hidden>
           <header class="shop-panel-header">
             <div>
@@ -119,7 +143,7 @@
               </article>
               <article class="pause-guide">
                 <h3>Menus & communication</h3>
-                <p><kbd>T</kbd> — arbre de compétences · <kbd>G</kbd> — clan · <kbd>B</kbd> — boutique.</p>
+                <p><kbd>T</kbd> — arbre de compétences · <kbd>G</kbd> — clan · <kbd>B</kbd> — boutique · <kbd>P</kbd> — profil.</p>
                 <p><kbd>Entrée</kbd> — ouvrir le chat et envoyer · <kbd>Échap</kbd> — fermer le chat ou ouvrir cette pause.</p>
                 <p><kbd>M</kbd> — activer/couper le son.</p>
               </article>
