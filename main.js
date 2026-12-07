@@ -1915,6 +1915,15 @@ function closeChat() {
   canvas.focus();
 }
 
+chatInput.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeChat();
+  }
+});
+chatInput.addEventListener("keyup", (e) => e.stopPropagation());
+
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const text = chatInput.value.trim();
@@ -1923,6 +1932,11 @@ chatForm.addEventListener("submit", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA") {
+    keys.clear();
+    if (event.key !== "Escape") return;
+  }
   const key = event.key.toLowerCase();
   if (joined && !spectatorMode && event.key === "Enter" && !chatOpen && !clanPanelOpen && !shopOpen && !profileOpen) {
     event.preventDefault();
@@ -2058,7 +2072,14 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
-window.addEventListener("keyup", (event) => keys.delete(event.key.toLowerCase()));
+window.addEventListener("keyup", (event) => {
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA") {
+    keys.clear();
+    return;
+  }
+  keys.delete(event.key.toLowerCase());
+});
 window.addEventListener("blur", () => keys.clear());
 
 function startDashAt(x, y) {
