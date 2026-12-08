@@ -23,7 +23,7 @@ export async function loadPlayer(pseudo, pin) {
       method: "GET",
       headers: {
         apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
+        "Content-Type": "application/json",
       },
     },
   );
@@ -47,7 +47,6 @@ export async function savePlayer(pseudo, pin, playerData) {
     method: "POST",
     headers: {
       apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
       "Content-Type": "application/json",
       Prefer: "resolution=merge-duplicates",
     },
