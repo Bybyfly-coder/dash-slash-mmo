@@ -7,6 +7,9 @@ const UPDATE_INTERVAL_MS = 100;
 const BOT_RESPAWN_MS = 3000;
 const PLAYER_TARGET_RANGE = 500;
 const DASH_TARGET_RANGE = 230;
+const BOT_DASH_COOLDOWN_MS = 2800;
+const BOT_PLAYER_REACTION_MS = 600;
+const BOT_DASH_DAMAGE = 15;
 const CHEST_TARGET_RANGE = 500;
 const BOT_CLANS = ["FOX", "ZEN", "NOVA"];
 const BOT_CHAT_MESSAGES = ["gg", "bien joué", "omg", "chaud le boss", "1v1 ?"];
@@ -71,7 +74,7 @@ function safeEdgePosition(safeZone) {
 function createBot(safeZone) {
   const playerClass = pickRandom(BOT_CLASSES);
   const classData = CLASSES[playerClass];
-  const level = 1 + Math.floor(Math.random() * 5);
+  const level = 1 + Math.floor(Math.random() * 3);
   const equippedSkin = pickRandom(Object.keys(SKINS));
   const equippedMount = Math.random() < 0.4 ? pickRandom(Object.keys(MOUNTS)) : null;
   const usedNames = new Set([...botStates.values()].map((bot) => bot.pseudo));
@@ -154,7 +157,7 @@ function resetBot(bot, safeZone) {
 
 function awardBotExperience(bot, amount) {
   bot.xp += amount;
-  while (bot.level < 5 && bot.xp >= bot.level * 100) {
+  while (bot.level < 3 && bot.xp >= bot.level * 100) {
     bot.level++;
     bot.skillPoints++;
     bot.hp = CLASSES[bot.playerClass].stats.hp;
@@ -274,7 +277,7 @@ function moveBot(bot, target, deltaSeconds, safeZone) {
   const directionX = dx / distance - dy / distance * strafe;
   const directionY = dy / distance + dx / distance * strafe;
   const directionLength = Math.hypot(directionX, directionY);
-  const speed = CLASSES[bot.playerClass].stats.speed * bot.moveSpeedMultiplier;
+  const speed = CLASSES[bot.playerClass].stats.speed * 0.8 * bot.moveSpeedMultiplier;
   const travelDistance = Math.min(distance, speed * deltaSeconds);
   const nextX = bot.x + directionX / directionLength * travelDistance;
   const nextY = bot.y + directionY / directionLength * travelDistance;
@@ -333,7 +336,9 @@ function dashAtTarget(bot, target, players, io, handleHit, now, objectives) {
   }
   if (bot.attackTargetId !== target.id) {
     bot.attackTargetId = target.id;
-    bot.attackReadyAt = now + 200 + Math.random() * 200;
+    bot.attackReadyAt = now + (target.kind
+      ? 200 + Math.random() * 200
+      : BOT_PLAYER_REACTION_MS);
     return;
   }
   if (now < bot.attackReadyAt || now < bot.dashCooldownUntil) return;
@@ -343,12 +348,12 @@ function dashAtTarget(bot, target, players, io, handleHit, now, objectives) {
   const startY = bot.y;
   const dashLength = Math.min(classData.stats.dashDistance, distance + 16);
   const aimAngle = Math.atan2(target.y - startY, target.x - startX);
-  const angle = aimAngle + (Math.random() * 20 - 10) * Math.PI / 180;
+  const angle = aimAngle + (Math.random() * 50 - 25) * Math.PI / 180;
   const endX = Math.max(16, Math.min(2984, startX + Math.cos(angle) * dashLength));
   const endY = Math.max(16, Math.min(2984, startY + Math.sin(angle) * dashLength));
   const dashId = ++nextBotDashId;
   bot.lastDashId = dashId;
-  bot.dashCooldownUntil = now + 1000 * (classData.stats.dashCooldownMultiplier ?? 1);
+  bot.dashCooldownUntil = now + BOT_DASH_COOLDOWN_MS;
   bot.angle = angle;
   bot.x = endX;
   bot.y = endY;
@@ -362,7 +367,7 @@ function dashAtTarget(bot, target, players, io, handleHit, now, objectives) {
     handleHit(
       bot,
       candidate,
-      25 + bot.level * 2,
+      BOT_DASH_DAMAGE,
       "dash",
       (classData.stats.knockbackMultiplier ?? 1) * 80,
     );
@@ -382,7 +387,7 @@ function dashAtTarget(bot, target, players, io, handleHit, now, objectives) {
     endX,
     endY,
   ) <= (boss.radius + 22) ** 2) {
-    objectives.handleBossHit?.(bot, 25 + bot.level * 2);
+    objectives.handleBossHit?.(bot, BOT_DASH_DAMAGE);
   }
 }
 

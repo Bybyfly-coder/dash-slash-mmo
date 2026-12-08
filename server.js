@@ -8,6 +8,7 @@ import { Server } from "socket.io";
 import { CLASSES } from "./classes.js";
 import { MOUNTS, SKINS } from "./cosmetics.js";
 import { updateBots } from "./bots.js";
+import { loadPlayer, savePlayer } from "./database.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -318,6 +319,10 @@ function saveAccountProgress(player) {
   account.equippedMount = player.equippedMount;
   account.stats = normalizePlayerStats(player.stats);
   account.achievements = normalizeAchievements(player.achievements);
+  const { pseudo, pin, ...playerData } = account;
+  void savePlayer(pseudo, pin, playerData).catch((error) => {
+    console.error("Supabase save failed:", error);
+  });
 }
 
 function emitPrivateSystemMessage(socket, text) {
@@ -1170,79 +1175,88 @@ function resolveDashHit(attacker, dash) {
   resolveChestHits(attacker, dash);
 }
 
-io.use((socket, next) => {
-  if (socket.handshake.auth?.spectator === true) {
-    socket.data.spectator = true;
+io.use(async (socket, next) => {
+  try {
+    if (socket.handshake.auth?.spectator === true) {
+      socket.data.spectator = true;
+      next();
+      return;
+    }
+
+    const requestedPseudo = socket.handshake.auth?.pseudo ?? socket.handshake.query?.pseudo;
+    const pseudo = sanitizePseudo(requestedPseudo);
+    const pin = socket.handshake.auth?.pin ?? socket.handshake.query?.pin;
+    const requestedClass = socket.handshake.auth?.playerClass ?? socket.handshake.query?.playerClass ?? "assassin";
+    if (typeof requestedClass !== "string" || !Object.hasOwn(CLASSES, requestedClass)) {
+      next(new Error("Classe de joueur inconnue."));
+      return;
+    }
+
+    if (pin !== undefined && (typeof pin !== "string" || !/^\d{4}$/.test(pin))) {
+      next(new Error("Le PIN doit contenir exactement 4 chiffres."));
+      return;
+    }
+
+    let account = accounts[pseudo] ?? await loadPlayer(pseudo, pin);
+    if (account && pin !== account.pin) {
+      next(new Error("PIN incorrect pour ce pseudo."));
+      return;
+    }
+
+    if (account) accounts[pseudo] = account;
+
+    if (account) {
+      account.gold = Number.isSafeInteger(account.gold) && account.gold >= 0 ? account.gold : 0;
+      account.stats = normalizePlayerStats(account.stats);
+      account.achievements = normalizeAchievements(account.achievements);
+      account.ownedSkins = [...new Set([
+        "default",
+        ...(Array.isArray(account.ownedSkins) ? account.ownedSkins : []),
+      ])].filter((id) => Object.hasOwn(SKINS, id));
+      account.equippedSkin = account.ownedSkins.includes(account.equippedSkin)
+        ? account.equippedSkin
+        : "default";
+      account.ownedMounts = [...new Set(
+        (Array.isArray(account.ownedMounts) ? account.ownedMounts : [])
+          .filter((id) => Object.hasOwn(MOUNTS, id)),
+      )];
+      account.equippedMount = account.ownedMounts.includes(account.equippedMount)
+        ? account.equippedMount
+        : null;
+    }
+
+    if (!account && pin !== undefined) {
+      account = {
+        pseudo,
+        pin,
+        score: 0,
+        xp: 0,
+        level: 1,
+        color: randomColor(),
+        playerClass: requestedClass,
+        skillPoints: 0,
+        unlockedSkills: [],
+        clanTag: "",
+        gold: 0,
+        ownedSkins: ["default"],
+        equippedSkin: "default",
+        ownedMounts: [],
+        equippedMount: null,
+        stats: normalizePlayerStats(),
+        achievements: [],
+      };
+      const { pseudo: accountPseudo, pin: accountPin, ...playerData } = account;
+      await savePlayer(accountPseudo, accountPin, playerData);
+      accounts[pseudo] = account;
+    }
+
+    socket.data.pseudo = pseudo;
+    socket.data.playerClass = account?.playerClass ?? requestedClass;
+    socket.data.clanTag = account?.clanTag ?? "";
     next();
-    return;
+  } catch (error) {
+    next(error);
   }
-
-  const requestedPseudo = socket.handshake.auth?.pseudo ?? socket.handshake.query?.pseudo;
-  const pseudo = sanitizePseudo(requestedPseudo);
-  const pin = socket.handshake.auth?.pin ?? socket.handshake.query?.pin;
-  const requestedClass = socket.handshake.auth?.playerClass ?? socket.handshake.query?.playerClass ?? "assassin";
-  if (typeof requestedClass !== "string" || !Object.hasOwn(CLASSES, requestedClass)) {
-    next(new Error("Classe de joueur inconnue."));
-    return;
-  }
-
-  if (pin !== undefined && (typeof pin !== "string" || !/^\d{4}$/.test(pin))) {
-    next(new Error("Le PIN doit contenir exactement 4 chiffres."));
-    return;
-  }
-
-  const account = accounts[pseudo];
-  if (account && pin !== account.pin) {
-    next(new Error("PIN incorrect pour ce pseudo."));
-    return;
-  }
-
-  if (account) {
-    account.gold = Number.isSafeInteger(account.gold) && account.gold >= 0 ? account.gold : 0;
-    account.stats = normalizePlayerStats(account.stats);
-    account.achievements = normalizeAchievements(account.achievements);
-    account.ownedSkins = [...new Set([
-      "default",
-      ...(Array.isArray(account.ownedSkins) ? account.ownedSkins : []),
-    ])].filter((id) => Object.hasOwn(SKINS, id));
-    account.equippedSkin = account.ownedSkins.includes(account.equippedSkin)
-      ? account.equippedSkin
-      : "default";
-    account.ownedMounts = [...new Set(
-      (Array.isArray(account.ownedMounts) ? account.ownedMounts : [])
-        .filter((id) => Object.hasOwn(MOUNTS, id)),
-    )];
-    account.equippedMount = account.ownedMounts.includes(account.equippedMount)
-      ? account.equippedMount
-      : null;
-  }
-
-  if (!account && pin !== undefined) {
-    accounts[pseudo] = {
-      pseudo,
-      pin,
-      score: 0,
-      xp: 0,
-      level: 1,
-      color: randomColor(),
-      playerClass: requestedClass,
-      skillPoints: 0,
-      unlockedSkills: [],
-      clanTag: "",
-      gold: 0,
-      ownedSkins: ["default"],
-      equippedSkin: "default",
-      ownedMounts: [],
-      equippedMount: null,
-      stats: normalizePlayerStats(),
-      achievements: [],
-    };
-  }
-
-  socket.data.pseudo = pseudo;
-  socket.data.playerClass = account?.playerClass ?? requestedClass;
-  socket.data.clanTag = account?.clanTag ?? "";
-  next();
 });
 
 io.on("connection", (socket) => {
