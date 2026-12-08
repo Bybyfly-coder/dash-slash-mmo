@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { Server } from "socket.io";
 import { CLASSES } from "./classes.js";
 import { MOUNTS, SKINS } from "./cosmetics.js";
+import { updateBots } from "./bots.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -178,6 +179,7 @@ function getPlayerDuel(player) {
 }
 
 function canPlayersFight(first, second) {
+  if (!first || !second || first.hp <= 0 || second.hp <= 0) return false;
   if (isPlayerInSafeZone(first) || isPlayerInSafeZone(second)) return false;
   const firstDuel = getPlayerDuel(first);
   const secondDuel = getPlayerDuel(second);
@@ -298,6 +300,7 @@ function incrementPlayerStat(player, stat) {
 }
 
 function saveAccountProgress(player) {
+  if (player.isBot) return;
   const account = accounts[player.pseudo];
   if (!account) return;
   account.score = player.score;
@@ -601,7 +604,8 @@ function updateWeatherZones(now) {
 function regenerateInSanctuary(elapsedSeconds) {
   if (elapsedSeconds <= 0) return;
   for (const player of Object.values(players)) {
-    if (!isPlayerInWeatherZone(player, "sanctuary") || player.hp >= maxHpFor(player)) continue;
+    if ((player.isBot && player.botRespawnAt > Date.now())
+      || !isPlayerInWeatherZone(player, "sanctuary") || player.hp >= maxHpFor(player)) continue;
     player.hp = Math.min(maxHpFor(player), player.hp + 5 * elapsedSeconds);
   }
 }
@@ -609,7 +613,8 @@ function regenerateInSanctuary(elapsedSeconds) {
 function regenerateInSafeZone(elapsedSeconds) {
   if (elapsedSeconds <= 0) return;
   for (const player of Object.values(players)) {
-    if (!isPlayerInSafeZone(player) || player.hp >= maxHpFor(player)) continue;
+    if ((player.isBot && player.botRespawnAt > Date.now())
+      || !isPlayerInSafeZone(player) || player.hp >= maxHpFor(player)) continue;
     player.hp = Math.min(maxHpFor(player), player.hp + 10 * elapsedSeconds);
   }
 }
@@ -767,7 +772,7 @@ function updateWorldBoss(now) {
   const boss = worldBoss;
   const affectedPlayerIds = [];
   for (const target of Object.values(players)) {
-    if (getPlayerDuel(target) || isPlayerInSafeZone(target)) continue;
+    if (target.hp <= 0 || getPlayerDuel(target) || isPlayerInSafeZone(target)) continue;
     if (Math.hypot(target.x - boss.x, target.y - boss.y) > boss.attackRadius) continue;
     if (hasActiveBuff(target, "shield", now)) {
       consumeShield(target);
@@ -786,7 +791,11 @@ function updateWorldBoss(now) {
       incrementPlayerStat(target, "deaths");
       target.killStreak = 0;
       target.bounty = 0;
-      Object.assign(target, randomPlayerPosition(), { hp: maxHpFor(target) });
+      if (target.isBot) {
+        target.botRespawnAt = Date.now() + 3000;
+      } else {
+        Object.assign(target, randomPlayerPosition(), { hp: maxHpFor(target) });
+      }
     }
     saveAccountProgress(target);
     affectedPlayerIds.push(target.id);
@@ -975,7 +984,11 @@ function emitPlayerDamage(attacker, target, damage, source, knockbackDistance) {
     const claimedBounty = target.bounty ?? 0;
     target.killStreak = 0;
     target.bounty = 0;
-    Object.assign(target, randomPlayerPosition(target.duelId), { hp: maxHpFor(target) });
+    if (target.isBot) {
+      target.botRespawnAt = Date.now() + 3000;
+    } else {
+      Object.assign(target, randomPlayerPosition(target.duelId), { hp: maxHpFor(target) });
+    }
     attacker.score += 100;
     attacker.gold += 25;
     addExperience(attacker, 50);
@@ -1681,6 +1694,13 @@ setInterval(() => {
   regenerateInSafeZone(elapsedSeconds);
   regenerateInSanctuary(elapsedSeconds);
   updateWorldBoss(now);
+  updateBots(players, orbs, io, safeZone, emitPlayerDamage, {
+    chests,
+    weatherZones,
+    worldBoss,
+    handleChestHit: resolveChestHits,
+    handleBossHit: damageWorldBoss,
+  });
   if (now - lastWeatherBroadcastAt >= 100) {
     lastWeatherBroadcastAt = now;
     io.emit("weatherZones", weatherZoneSnapshot());
